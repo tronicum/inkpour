@@ -2018,6 +2018,158 @@ async function main() {
       assert(blocks.some(b => b.type === 'bulleted_list_item'), 'missing bulleted list items');
     });
 
+    await test('inline bold/italic/strike/code become rich-text annotations', () => {
+      const rt = markdownToNotionBlocks('Plain **bold** *it* ~~gone~~ `x()` end')[0].paragraph.rich_text;
+      const find = c => rt.find(r => r.text.content === c);
+      assert(find('Plain ') && !find('Plain ').annotations, JSON.stringify(rt));
+      assert(find('bold').annotations.bold === true, JSON.stringify(rt));
+      assert(find('it').annotations.italic === true, JSON.stringify(rt));
+      assert(find('gone').annotations.strikethrough === true, JSON.stringify(rt));
+      assert(find('x()').annotations.code === true, JSON.stringify(rt));
+      assert(!rt.some(r => r.text.content.includes('**') || r.text.content.includes('`')), 'literal markdown left over');
+    });
+
+    await test('nested formatting and links inside bold', () => {
+      const rt = markdownToNotionBlocks('**see [docs](https://ex.com/a_(b)) now**')[0].paragraph.rich_text;
+      const link = rt.find(r => r.text.content === 'docs');
+      assert(link && link.text.link.url === 'https://ex.com/a_(b)', JSON.stringify(rt));
+      assert(link.annotations.bold === true, 'link inside bold lost bold');
+      assert(rt.every(r => r.annotations && r.annotations.bold), JSON.stringify(rt));
+    });
+
+    await test('non-http link targets stay readable text, not a rejected link', () => {
+      const rt = markdownToNotionBlocks('[local](file:///etc/x) ok')[0].paragraph.rich_text;
+      assert(!rt.some(r => r.text.link), JSON.stringify(rt));
+      assert(rt.map(r => r.text.content).join('') === 'local (file:///etc/x) ok', JSON.stringify(rt));
+    });
+
+    await test('footnote refs read as [N]; backslash escapes are unescaped', () => {
+      const rt = markdownToNotionBlocks('Claim[^1] costs \\*5\\*')[0].paragraph.rich_text;
+      assert(rt.map(r => r.text.content).join('') === 'Claim[1] costs *5*', JSON.stringify(rt));
+      assert(rt.length === 1, 'adjacent plain segments should merge into one run');
+    });
+
+    await test('spaced-out asterisks (arithmetic) stay literal, not italic', () => {
+      const rt = markdownToNotionBlocks('2 * 3 * 4 = 24')[0].paragraph.rich_text;
+      assert(rt.length === 1 && !rt[0].annotations && rt[0].text.content === '2 * 3 * 4 = 24', JSON.stringify(rt));
+    });
+
+    await test('rich_text never exceeds 100 items', () => {
+      const md = Array.from({ length: 150 }, (_, i) => `**b${i}** p`).join(' ');
+      const rt = markdownToNotionBlocks(md)[0].paragraph.rich_text;
+      assert(rt.length <= 100, `got ${rt.length}`);
+      assert(rt.every(r => r.text.content.length <= 2000), 'text object over 2000 chars');
+    });
+
+    // Helpers for the limit tests below: all text in a block tree, and a
+    // check that a batch fits one Notion request (≤100 top-level, ≤1000
+    // blocks incl. nested, ≤500KB JSON, every array ≤100).
+    const notionText = bs => bs.map(b => {
+      const body = b[b.type] || {};
+      const own  = (body.rich_text || []).map(r => r.text.content).join('');
+      const cells = b.type === 'table_row' ? body.cells.map(c => c.map(r => r.text.content).join('')).join('|') : '';
+      const kids = notionText(body.children || []);
+      return own + cells + (kids ? '\n' + kids : '');
+    }).join('\n');
+    const assertBatchesFit = batches => {
+      const count = bs => bs.reduce((s, b) => s + 1 + count((b[b.type] || {}).children || []), 0);
+      const arraysOk = bs => bs.length <= 100 && bs.every(b => {
+        const body = b[b.type] || {};
+        return (body.rich_text || []).length <= 100 && arraysOk(body.children || []);
+      });
+      for (const batch of batches) {
+        const bytes = new TextEncoder().encode(JSON.stringify({ children: batch })).length;
+        assert(bytes <= 500000, `batch is ${bytes} bytes`);
+        assert(count(batch) <= 1000, `batch has ${count(batch)} blocks`);
+        assert(arraysOk(batch), 'an array exceeds 100 items');
+      }
+    };
+
+    await test('over-100-run paragraph keeps ALL its text', () => {
+      const md = '*x* '.repeat(50) + 'z'.repeat(3000);
+      const blocks = markdownToNotionBlocks(md);
+      assert(notionText(blocks) === md.replace(/\*/g, '').trim(), 'text lost');
+      assertBatchesFit(batchNotionBlocks(blocks));
+    });
+
+    await test('a 250k-char paragraph continues across blocks without loss', () => {
+      const md = 'é'.repeat(250000);
+      const blocks = markdownToNotionBlocks(md);
+      assert(blocks.length > 1 && blocks.every(b => b.type === 'paragraph'), `got ${blocks.length} blocks`);
+      assert(notionText(blocks).replace(/\n/g, '') === md, 'text lost');
+      assertBatchesFit(batchNotionBlocks(blocks));
+    });
+
+    await test('one list item with 1000+ descendants still fits per-request limits', () => {
+      let md = '* root\n';
+      for (let c = 0; c < 10; c++) {
+        md += `  * child${c}\n`;
+        for (let g = 0; g < 100; g++) md += `    * g${c}-${g}\n`;
+      }
+      const blocks = markdownToNotionBlocks(md);
+      const batches = batchNotionBlocks(blocks);
+      assertBatchesFit(batches);
+      const all = notionText(blocks);
+      assert(all.includes('g9-99') && all.includes('child9') && all.includes('root'), 'items lost');
+      assert(all.split('\n').length === 1011, `expected 1011 items, got ${all.split('\n').length}`);
+    });
+
+    await test('large formatted tables are batched under the 500KB payload cap', () => {
+      const row = '| ' + Array(20).fill('**x**').join(' | ') + ' |';
+      const table = row + '\n|' + ' --- |'.repeat(20) + '\n' + Array(99).fill(row).join('\n');
+      const blocks = markdownToNotionBlocks(Array(8).fill(table).join('\n\n'));
+      const batches = batchNotionBlocks(blocks);
+      assert(batches.length > 1, 'expected the tables to need more than one request');
+      assertBatchesFit(batches);
+    });
+
+    await test('nested lists (convertList 2-space indent) become children', () => {
+      const blocks = markdownToNotionBlocks('* top\n  * child\n    1. grand\n* next');
+      assert(blocks.length === 2, `expected 2 top-level items, got ${blocks.length}`);
+      const child = blocks[0].bulleted_list_item.children[0];
+      assert(child.bulleted_list_item.rich_text[0].text.content === 'child', JSON.stringify(blocks[0]));
+      const grand = child.bulleted_list_item.children[0];
+      assert(grand.type === 'numbered_list_item' && grand.numbered_list_item.rich_text[0].text.content === 'grand', JSON.stringify(child));
+    });
+
+    await test('list nesting is capped at Notion\'s two levels per request', () => {
+      const blocks = markdownToNotionBlocks('* a\n  * b\n    * c\n      * d');
+      const c = blocks[0].bulleted_list_item.children[0].bulleted_list_item.children;
+      assert(c.length === 2, `d should be a sibling of c at depth 2, got ${JSON.stringify(c)}`);
+      assert(!c[0].bulleted_list_item.children, 'depth-3 children must not exist');
+    });
+
+    await test('a list item never gets more than 100 children', () => {
+      const md = '* parent\n' + Array.from({ length: 130 }, (_, i) => `  * c${i}`).join('\n');
+      const blocks = markdownToNotionBlocks(md);
+      assert(blocks[0].bulleted_list_item.children.length === 100, 'children not capped at 100');
+      const count = bs => bs.reduce((s, b) => s + 1 + count(b[b.type].children || []), 0);
+      assert(count(blocks) === 131, `items lost: ${count(blocks)}`);
+      const maxKids = bs => Math.max(bs.length, ...bs.map(b => maxKids(b[b.type].children || [])));
+      assert(maxKids(blocks) <= 100, 'some children array exceeds 100');
+    });
+
+    await test('GFM tables become Notion table blocks with formatted cells', () => {
+      const blocks = markdownToNotionBlocks('| Name | Cost |\n| --- | --: |\n| **A** | 1 \\| 2 |\n| B | 3 |');
+      assert(blocks.length === 1 && blocks[0].type === 'table', JSON.stringify(blocks));
+      const t = blocks[0].table;
+      assert(t.table_width === 2 && t.has_column_header === true, JSON.stringify(t));
+      assert(t.children.length === 3, `header + 2 rows, got ${t.children.length}`);
+      const cellA = t.children[1].table_row.cells[0][0];
+      assert(cellA.text.content === 'A' && cellA.annotations.bold, JSON.stringify(cellA));
+      assert(t.children[1].table_row.cells[1][0].text.content === '1 | 2', 'escaped pipe not restored');
+    });
+
+    await test('tables over 100 rows split into several tables, each with the header', () => {
+      const md = '| H |\n| --- |\n' + Array.from({ length: 150 }, (_, i) => `| r${i} |`).join('\n');
+      const blocks = markdownToNotionBlocks(md);
+      assert(blocks.length === 2, `expected 2 tables, got ${blocks.length}`);
+      assert(blocks.every(b => b.table.children.length <= 100), 'table over 100 rows');
+      assert(blocks[1].table.children[0].table_row.cells[0][0].text.content === 'H', 'header not repeated');
+      const rows = blocks.reduce((s, b) => s + b.table.children.length - 1, 0);
+      assert(rows === 150, `lost rows: ${rows}`);
+    });
+
     await test('empty input returns an empty array', () => {
       assert(Array.isArray(markdownToNotionBlocks('')), 'should return an array');
       assert(markdownToNotionBlocks('').length === 0, 'should be empty');
@@ -2046,6 +2198,14 @@ async function main() {
 
     await test('empty input returns no batches', () => {
       assert(batchNotionBlocks([]).length === 0, 'expected zero batches for empty input');
+    });
+
+    await test('nested children count toward the 1000-block payload limit', () => {
+      const row = { type: 'table_row', table_row: { cells: [] } };
+      const table = () => ({ type: 'table', table: { table_width: 1, children: Array(100).fill(row) } });
+      const batches = batchNotionBlocks(Array.from({ length: 25 }, table)); // 25 × 101 blocks
+      assert(batches.length === 3, `expected 3 batches, got ${batches.length}`);
+      assert(batches.every(b => b.length * 101 <= 1000), `batch over 1000 blocks: ${batches.map(b => b.length)}`);
     });
 
     await test('custom batch size is respected', () => {

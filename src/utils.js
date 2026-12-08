@@ -609,17 +609,31 @@ function buildPlainText(messages, title, site, opts = {}, sourceUrl = '') {
 // in src/content.js and convertList()), so the converter only needs to
 // understand: ATX headings (#..######, clamped to heading_1/2/3 — Notion's
 // v1 append endpoint only needs 1/2/3 per the Batch 5 scope), fenced code
-// blocks (```lang), blockquotes (consecutive "> " lines), flat (non-nested)
-// "* " / "N. " list items, and "---" horizontal rules (mapped to Notion's
+// blocks (```lang), blockquotes (consecutive "> " lines), "* " / "N. " list
+// items (nested by convertList()'s 2-space indent), GFM pipe tables (as
+// emitted by convertTable()), and "---" horizontal rules (mapped to Notion's
 // divider block, including the closing delimiter of Inkpour's own optional
 // YAML front matter, which is preserved as a single `yaml` code block rather
-// than exploded line by line). Nested lists and tables are explicitly out of
-// scope for v1 (see planning/TODOs.md Batch 5) — nested list indentation is
-// currently flattened (treated as a top-level item), and inline formatting
-// (**bold**, *italic*, links, etc.) is preserved as literal text rather than
-// converted to Notion rich-text annotations; both are known v1 limitations.
+// than exploded line by line).
+//
+// Inline markdown (**bold**, *italic*, ~~strike~~, `code`, [links](url),
+// backslash escapes) becomes real Notion rich-text annotations/links;
+// footnote references `[^N]` read as "[N]" (Notion has no superscript).
+//
+// Notion request limits honoured here (developers.notion.com/reference/
+// request-limits + patch-block-children, re-checked 2026-12): ≤2000 chars
+// per text.content and per link URL, ≤100 items per rich_text array and per
+// children array, ≤1000 blocks and two levels of nesting per request.
 
 const NOTION_RICH_TEXT_MAX = 2000; // Notion's per-text-object content length limit
+const NOTION_ARRAY_MAX     = 100;  // rich_text items / children per array
+const NOTION_MAX_NESTING   = 2;    // nesting levels allowed in one append request
+const NOTION_MAX_BLOCKS    = 1000; // block elements per request payload
+const NOTION_MAX_BYTES     = 450000; // payload cap is 500KB; keep headroom for the envelope
+const NOTION_BLOCK_BYTES   = 100000; // per-block budget when splitting long text/tables/lists
+
+const _notionEncoder = new TextEncoder();
+function _notionBytes(obj) { return _notionEncoder.encode(JSON.stringify(obj)).length; }
 
 function _notionTextRuns(content) {
   const text = content == null ? '' : String(content);
@@ -629,6 +643,133 @@ function _notionTextRuns(content) {
     runs.push({ type: 'text', text: { content: text.slice(i, i + NOTION_RICH_TEXT_MAX) } });
   }
   return runs;
+}
+
+// Inline markdown tokens, tried at each position (first alternative wins):
+//   1 escaped char · 2 `code` · 3 ***bold italic*** · 4 **bold** ·
+//   5 *italic* · 6 ~~strike~~ · 7 [^N] footnote ref · 8/9 [text](url)
+// The link URL allows one level of balanced parens (Wikipedia-style URLs).
+const _NOTION_INLINE_RE = new RegExp([
+  '\\\\([\\\\`*_{}\\[\\]()#+\\-.!|~>])',
+  '`([^`\\n]+)`',
+  // Emphasis must hug its text (CommonMark flanking; htmlToMarkdown trims
+  // inner text, so its own output always does) — "2 * 3 * 4" stays literal.
+  '\\*\\*\\*(?!\\s)(.+?)(?<!\\s)\\*\\*\\*',
+  '\\*\\*(?!\\s)(.+?)(?<!\\s)\\*\\*',
+  '\\*(?![\\s*])([^*\\n]+?)(?<!\\s)\\*',
+  '~~(?!\\s)(.+?)(?<!\\s)~~',
+  '\\[\\^([^\\]\\s]+)\\]',
+  '\\[([^\\]]+)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)(?:\\s+"[^"]*")?\\)',
+].join('|'), 'g');
+
+function _notionLinkUrl(url) {
+  return /^(https?:|mailto:)/i.test(url) && url.length <= NOTION_RICH_TEXT_MAX ? url : null;
+}
+
+/** Collect flat {content, ann, url} segments from inline markdown. */
+function _notionInlineSegments(md, ann, url, out) {
+  const re = new RegExp(_NOTION_INLINE_RE.source, 'g');
+  let last = 0;
+  let m;
+  const push = (content, a = ann, u = url) => { if (content) out.push({ content, ann: a, url: u }); };
+  while ((m = re.exec(md)) !== null) {
+    push(md.slice(last, m.index));
+    if      (m[1] !== undefined) push(m[1]);
+    else if (m[2] !== undefined) push(m[2], { ...ann, code: true });
+    else if (m[3] !== undefined) _notionInlineSegments(m[3], { ...ann, bold: true, italic: true }, url, out);
+    else if (m[4] !== undefined) _notionInlineSegments(m[4], { ...ann, bold: true }, url, out);
+    else if (m[5] !== undefined) _notionInlineSegments(m[5], { ...ann, italic: true }, url, out);
+    else if (m[6] !== undefined) _notionInlineSegments(m[6], { ...ann, strikethrough: true }, url, out);
+    else if (m[7] !== undefined) push(`[${m[7]}]`);
+    else if (m[8] !== undefined) {
+      const href = _notionLinkUrl(m[9]);
+      if (href) _notionInlineSegments(m[8], ann, href, out);
+      else      _notionInlineSegments(`${m[8]} (${m[9]})`, ann, url, out);
+    }
+    last = m.index + m[0].length;
+  }
+  push(md.slice(last));
+  return out;
+}
+
+/**
+ * Inline markdown → Notion rich_text array with real annotations and links.
+ * Plain text yields the same `{type:'text', text:{content}}` shape as
+ * _notionTextRuns (no annotations/link keys unless something is set).
+ */
+function _notionRichText(md) {
+  const text = md == null ? '' : String(md);
+  if (!text) return _notionTextRuns('');
+  const segs = _notionInlineSegments(text, {}, null, []);
+  // Merge neighbours with identical formatting (e.g. "a" + escaped "*" + "b").
+  const merged = [];
+  for (const s of segs) {
+    const prev = merged[merged.length - 1];
+    if (prev && prev.url === s.url && JSON.stringify(prev.ann) === JSON.stringify(s.ann)) prev.content += s.content;
+    else merged.push({ ...s });
+  }
+  const runs = [];
+  for (const s of merged) {
+    const annotations = {};
+    for (const k of ['bold', 'italic', 'strikethrough', 'code']) if (s.ann[k]) annotations[k] = true;
+    for (let i = 0; i < s.content.length; i += NOTION_RICH_TEXT_MAX) {
+      const run = { type: 'text', text: { content: s.content.slice(i, i + NOTION_RICH_TEXT_MAX) } };
+      if (s.url) run.text.link = { url: s.url };
+      if (Object.keys(annotations).length) run.annotations = { ...annotations };
+      runs.push(run);
+    }
+  }
+  return runs.length ? _notionFitRuns(runs) : _notionTextRuns('');
+}
+
+/**
+ * Bring a run list under Notion's 100-item rich_text cap without losing text:
+ * keep as many leading formatted runs as fit and fold the rest into plain
+ * 2000-char chunks. Only text over ~200k chars still yields >100 runs —
+ * _notionRunGroups() then spreads it over several blocks.
+ */
+function _notionFitRuns(runs) {
+  if (runs.length <= NOTION_ARRAY_MAX) return runs;
+  for (let k = NOTION_ARRAY_MAX - 1; k >= 0; k--) {
+    const tail = runs.slice(k).map(r => r.text.content).join('');
+    if (k + Math.ceil(tail.length / NOTION_RICH_TEXT_MAX) <= NOTION_ARRAY_MAX) {
+      return [...runs.slice(0, k), ..._notionTextRuns(tail)];
+    }
+  }
+  return _notionTextRuns(runs.map(r => r.text.content).join(''));
+}
+
+/** Split runs into groups of ≤100 items and ≤NOTION_BLOCK_BYTES — one per block. */
+function _notionRunGroups(runs) {
+  const groups = [];
+  let cur = [];
+  let bytes = 0;
+  for (const r of runs) {
+    const b = _notionBytes(r);
+    if (cur.length && (cur.length >= NOTION_ARRAY_MAX || bytes + b > NOTION_BLOCK_BYTES)) {
+      groups.push(cur);
+      cur = [];
+      bytes = 0;
+    }
+    cur.push(r);
+    bytes += b;
+  }
+  if (cur.length) groups.push(cur);
+  return groups;
+}
+
+/** Split a GFM table row into raw cell strings (honours `\|` escapes). */
+function _notionTableCells(line) {
+  const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '\\' && inner[i + 1] === '|') { cur += '\\|'; i++; continue; }
+    if (inner[i] === '|') { cells.push(cur.trim()); cur = ''; continue; }
+    cur += inner[i];
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 // Common fenced-code-block language aliases (as emitted by content.js's
@@ -671,6 +812,15 @@ function markdownToNotionBlocks(markdown) {
   const lines = String(markdown).replace(/\r\n/g, '\n').split('\n');
   let i = 0;
 
+  // Text too long for one block (>100 runs or >NOTION_BLOCK_BYTES) continues
+  // in follow-on blocks — never truncated. Headings continue as paragraphs.
+  const textBlocks = (type, runs) => _notionRunGroups(runs).map((rt, n) =>
+    (n === 0 || type === 'paragraph' || type === 'quote')
+      ? { type, [type]: { rich_text: rt } }
+      : { type: 'paragraph', paragraph: { rich_text: rt } });
+  const codeBlocks = (text, language) => _notionRunGroups(_notionTextRuns(text)).map(rt =>
+    ({ type: 'code', code: { caption: [], rich_text: rt, language } }));
+
   // Optional YAML front matter (only meaningful at the very start of the
   // document) — kept verbatim as a single code block rather than exploded
   // line by line; it's Inkpour's own metadata header, not conversational
@@ -679,7 +829,7 @@ function markdownToNotionBlocks(markdown) {
     const closeIdx = lines.indexOf('---', 1);
     if (closeIdx !== -1) {
       const yamlLines = lines.slice(1, closeIdx);
-      blocks.push({ type: 'code', code: { caption: [], rich_text: _notionTextRuns(yamlLines.join('\n')), language: 'yaml' } });
+      blocks.push(...codeBlocks(yamlLines.join('\n'), 'yaml'));
       i = closeIdx + 1;
     }
   }
@@ -689,15 +839,16 @@ function markdownToNotionBlocks(markdown) {
     if (!paragraphBuf.length) return;
     const text = paragraphBuf.join('\n').trim();
     paragraphBuf = [];
-    if (text) blocks.push({ type: 'paragraph', paragraph: { rich_text: _notionTextRuns(text) } });
+    if (text) blocks.push(...textBlocks('paragraph', _notionRichText(text)));
   };
 
   const HEADING_RE = /^(#{1,6})\s+(.*)$/;
   const QUOTE_RE    = /^>\s?(.*)$/;
-  const UL_RE       = /^[*-]\s+(.*)$/;
-  const OL_RE       = /^\d+\.\s+(.*)$/;
+  const LIST_RE     = /^( *)([*-]|\d+\.)\s+(.*)$/;
   const FENCE_RE    = /^```\s*([\w+#.-]*)\s*$/;
   const HR_RE       = /^-{3,}$/;
+  const TABLE_ROW_RE = /^\s*\|.*\|\s*$/;
+  const TABLE_SEP_RE = /^\s*\|(\s*:?-+:?\s*\|)+\s*$/; // convertTable() emits "--:" for numeric columns
 
   while (i < lines.length) {
     const line = lines[i];
@@ -714,7 +865,7 @@ function markdownToNotionBlocks(markdown) {
         i++;
       }
       i++; // skip the closing ``` (or run off the end if unterminated)
-      blocks.push({ type: 'code', code: { caption: [], rich_text: _notionTextRuns(codeLines.join('\n')), language: _notionCodeLanguage(lang) } });
+      blocks.push(...codeBlocks(codeLines.join('\n'), _notionCodeLanguage(lang)));
       continue;
     }
 
@@ -741,7 +892,7 @@ function markdownToNotionBlocks(markdown) {
       flushParagraph();
       const level = Math.min(headingMatch[1].length, 3);
       const type  = `heading_${level}`;
-      blocks.push({ type, [type]: { rich_text: _notionTextRuns(headingMatch[2].trim()) } });
+      blocks.push(...textBlocks(type, _notionRichText(headingMatch[2].trim())));
       i++;
       continue;
     }
@@ -754,25 +905,88 @@ function markdownToNotionBlocks(markdown) {
         quoteLines.push(lines[i].match(QUOTE_RE)[1]);
         i++;
       }
-      blocks.push({ type: 'quote', quote: { rich_text: _notionTextRuns(quoteLines.join('\n').trim()) } });
+      blocks.push(...textBlocks('quote', _notionRichText(quoteLines.join('\n').trim())));
       continue;
     }
 
-    // Flat unordered list item (buildMarkdown/convertList always emits "* ")
-    const ulMatch = line.match(UL_RE);
-    if (ulMatch) {
+    // GFM pipe table (convertTable(): header row, separator row, body rows)
+    // → a Notion table block, which must be created with its rows. A table
+    // over 99 body rows or NOTION_BLOCK_BYTES is split into consecutive
+    // tables, each repeating the header, to stay under the 100-children cap
+    // and the payload size limit.
+    if (TABLE_ROW_RE.test(line) && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
       flushParagraph();
-      blocks.push({ type: 'bulleted_list_item', bulleted_list_item: { rich_text: _notionTextRuns(ulMatch[1].trim()) } });
-      i++;
+      const headerCells = _notionTableCells(line);
+      const width  = Math.min(headerCells.length, NOTION_ARRAY_MAX);
+      i += 2;
+      // A cell's rich_text can't be continued elsewhere; only a single cell
+      // over ~200k chars (never seen in a chat export) would be cut here.
+      const toRow = cells => ({
+        type: 'table_row',
+        table_row: { cells: Array.from({ length: width }, (_, c) => _notionRichText(cells[c] || '').slice(0, NOTION_ARRAY_MAX)) },
+      });
+      const header = toRow(headerCells);
+      const headerBytes = _notionBytes(header);
+      let rows = [];
+      let bytes = headerBytes;
+      const flushTable = () => {
+        blocks.push({
+          type: 'table',
+          table: { table_width: width, has_column_header: true, has_row_header: false, children: [header, ...rows] },
+        });
+        rows = [];
+        bytes = headerBytes;
+      };
+      while (i < lines.length && TABLE_ROW_RE.test(lines[i])) {
+        const row = toRow(_notionTableCells(lines[i]));
+        const b = _notionBytes(row);
+        if (rows.length && (rows.length >= NOTION_ARRAY_MAX - 1 || bytes + b > NOTION_BLOCK_BYTES)) flushTable();
+        rows.push(row);
+        bytes += b;
+        i++;
+      }
+      flushTable();
       continue;
     }
 
-    // Flat ordered list item ("1. ", "2. ", ...)
-    const olMatch = line.match(OL_RE);
-    if (olMatch) {
+    // List items — convertList() emits "* " / "N. " with 2 spaces of indent
+    // per nesting level. Nested items become Notion `children`, capped at
+    // Notion's two levels per request (deeper items attach at the deepest
+    // allowed level); a parent already holding 100 children gets further
+    // items as siblings instead, and a top-level item's whole subtree is kept
+    // under the per-request block/byte limits (batchNotionBlocks can't split
+    // a single block) by starting a new top-level item when it would overflow.
+    if (LIST_RE.test(line)) {
       flushParagraph();
-      blocks.push({ type: 'numbered_list_item', numbered_list_item: { rich_text: _notionTextRuns(olMatch[1].trim()) } });
-      i++;
+      const stack = []; // stack[d] = the block that items at depth d+1 nest under
+      let rootCount = 0;
+      let rootBytes = 0;
+      // Returns the depth actually used.
+      const place = (block, depth) => {
+        const b = _notionBytes(block);
+        if (depth > 0 && (rootCount + 1 > NOTION_MAX_BLOCKS || rootBytes + b > NOTION_MAX_BYTES)) depth = 0;
+        while (depth > 0) {
+          const parent = stack[depth - 1];
+          const kids = parent[parent.type].children || (parent[parent.type].children = []);
+          if (kids.length < NOTION_ARRAY_MAX) { kids.push(block); break; }
+          depth--;
+        }
+        if (depth === 0) { blocks.push(block); rootCount = 0; rootBytes = 0; }
+        rootCount += 1;
+        rootBytes += b;
+        return depth;
+      };
+      while (i < lines.length && LIST_RE.test(lines[i])) {
+        const [, spaces, marker, content] = lines[i].match(LIST_RE);
+        const type  = /\d/.test(marker) ? 'numbered_list_item' : 'bulleted_list_item';
+        const [first, ...rest] = textBlocks(type, _notionRichText(content.trim()));
+        const depth = place(first, Math.min(Math.floor(spaces.length / 2), stack.length, NOTION_MAX_NESTING));
+        // An item too long for one block continues as paragraphs right after it.
+        for (const extra of rest) place(extra, depth);
+        stack.length = depth;
+        stack[depth] = first;
+        i++;
+      }
       continue;
     }
 
@@ -786,18 +1000,39 @@ function markdownToNotionBlocks(markdown) {
 }
 
 /**
- * Splits a flat array of Notion block objects into sequential batches of at
- * most `size` (Notion's append-children endpoint rejects `children` arrays
- * longer than 100 in a single request).
+ * Splits an array of top-level Notion block objects into sequential batches
+ * of at most `size` (Notion's append-children endpoint rejects `children`
+ * arrays longer than 100) and at most `maxTotal` blocks counting nested
+ * children — list sub-items and table rows (a payload may hold at most 1000
+ * block elements) — and at most `maxBytes` of serialized JSON (the payload
+ * cap is 500KB). markdownToNotionBlocks() keeps every single block within
+ * these limits, so a batch only ever needs to split *between* blocks.
  * @param {Array<object>} blocks
  * @param {number} size
+ * @param {number} maxTotal
+ * @param {number} maxBytes
  * @returns {Array<Array<object>>}
  */
-function batchNotionBlocks(blocks, size = 100) {
+function batchNotionBlocks(blocks, size = NOTION_ARRAY_MAX, maxTotal = NOTION_MAX_BLOCKS, maxBytes = NOTION_MAX_BYTES) {
+  const weight = b => 1 + ((b[b.type] && b[b.type].children) || []).reduce((s, c) => s + weight(c), 0);
   const batches = [];
-  for (let i = 0; i < blocks.length; i += size) {
-    batches.push(blocks.slice(i, i + size));
+  let cur = [];
+  let curWeight = 0;
+  let curBytes = 0;
+  for (const b of blocks) {
+    const w = weight(b);
+    const bytes = _notionBytes(b) + 1; // + array comma
+    if (cur.length && (cur.length >= size || curWeight + w > maxTotal || curBytes + bytes > maxBytes)) {
+      batches.push(cur);
+      cur = [];
+      curWeight = 0;
+      curBytes = 0;
+    }
+    cur.push(b);
+    curWeight += w;
+    curBytes += bytes;
   }
+  if (cur.length) batches.push(cur);
   return batches;
 }
 

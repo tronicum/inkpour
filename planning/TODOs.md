@@ -459,6 +459,18 @@ path is one self-contained click handler (settings.js:138–162) building one
   integration token was available in this sandbox. Needs Stefan's real
   Notion token before this can be marked fully done (flagged, as
   anticipated by the original note).
+- [x] **S → v1 limitations lifted 2026-12** Inline markdown now converts to
+  real rich-text annotations (bold/italic/strikethrough/code) and links
+  (http/https/mailto only; anything else stays readable text so Notion
+  doesn't reject the request), footnote refs read as "[N]"; nested lists
+  become `children` (capped at Notion's two nesting levels per request,
+  ≤100 children per parent); GFM tables become `table` blocks (split every
+  99 body rows or ~100KB, header repeated). Over-long text continues in
+  follow-on blocks instead of being truncated. `batchNotionBlocks()` now
+  keeps each request ≤1000 blocks (counting nested children) and ≤450KB of
+  JSON (cap is 500KB). Limits re-checked against
+  developers.notion.com request-limits + patch-block-children. Still **not
+  verified against a real Notion workspace** — same caveat as above.
 
 ## Batch 6 — Direct-to-vault saving via File System Access API (dedicated session)
 - [x] **M → implemented, pending live click-through test** `showDirectoryPicker()`
