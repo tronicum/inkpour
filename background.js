@@ -112,6 +112,21 @@ function recordBgError(where, err) {
   });
 }
 
+/** The in-page FAB, context menu and keyboard shortcut have no popup to show
+ *  an error in — before this they silently gave up after the "Extracting…"
+ *  toast (issue #58). Show the content script's error, plus its privacy-safe
+ *  diagnostic line, as an in-page toast instead. A missing response means no
+ *  content script (unsupported page): nothing to say there. */
+function toastExtractFailure(tabId, response) {
+  if (!response || response.messages?.length) return;
+  api.tabs.sendMessage(tabId, {
+    action:  'showToast',
+    text:    response.error || api.i18n.getMessage('popupStatusNoMessagesFound'),
+    variant: response.streaming ? 'info' : 'error',
+    detail:  response.diagnostic || '',
+  }).catch(() => {});
+}
+
 // Catch anything that escapes a handler, so a crash is visible in the popup
 // rather than only in a console nobody on iOS can open.
 self.addEventListener?.('error', (e) => recordBgError('uncaught', e?.error || e?.message));
@@ -215,7 +230,7 @@ api.runtime.onMessage.addListener((message, sender) => {
       api.tabs.sendMessage(tabId, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
       response = await api.tabs.sendMessage(tabId, { action: 'extract' });
     } catch { return; }
-    if (!response?.messages?.length) return;
+    if (!response?.messages?.length) { toastExtractFailure(tabId, response); return; }
 
     const stored   = await api.storage.local.get('inkpour_settings');
     const settings = Object.assign(
@@ -480,7 +495,7 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
   } catch {
     return;
   }
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   const stored   = await api.storage.local.get('inkpour_settings');
   const settings = Object.assign(
@@ -682,7 +697,7 @@ async function runCommand(command) {
     return; // not a supported page
   }
 
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   // Load user settings so keyboard shortcuts respect all preferences
   const stored   = await api.storage.local.get('inkpour_settings');
