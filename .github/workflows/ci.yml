@@ -46,19 +46,15 @@ jobs:
             popup.js
             print.js
             settings.js
+            history.js
             src/content.js
-            src/extractors/chatgpt.js
-            src/extractors/claude.js
-            src/extractors/gemini.js
-            src/extractors/aistudio.js
-            src/extractors/copilot.js
-            src/extractors/index.js
-            src/exporters/markdown.js
-            src/exporters/pdf.js
-            src/exporters/json.js
-            src/browser/index.js
-            src/browser/firefox.js
-            src/browser/safari.js
+            src/utils.js
+            src/i18n.js
+            src/vaultHandle.js
+            src/redact.js
+            src/diff.js
+            src/exportArchive.js
+            src/settingsSync.js
           )
           FAILED=0
           for f in "${FILES[@]}"; do

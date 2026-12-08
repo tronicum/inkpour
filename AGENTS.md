@@ -58,7 +58,7 @@ Copilot, Google AI Mode, and ~20 more — to Markdown/PDF/HTML/JSON/DOCX.
   `.github/workflows/midnight-snapshot.yml`, and manual local builds alike.
   A new top-level file/folder that shouldn't ship gets excluded here, never
   hand-duplicated into a workflow YAML's own `zip` step.
-- `test/run-jsdom.js` — the real test suite (318 tests as of this writing),
+- `test/run-jsdom.js` — the real test suite (570+ tests as of 2026-12),
   pure Node + JSDOM, no browser required: `npm test`. Loads
   `src/content.js` / `src/utils.js` / `src/vaultHandle.js` via
   `vm.runInThisContext` against real saved-page fixtures in
@@ -66,16 +66,14 @@ Copilot, Google AI Mode, and ~20 more — to Markdown/PDF/HTML/JSON/DOCX.
 - `test/e2e/*.spec.js` — Playwright. Cannot run in most sandboxes (needs a
   real browser download); treat as reference / run on a real machine.
 
-### Dead code warning
+### No per-platform module tree
 
-`src/extractors/`, `src/exporters/`, and `src/browser/` look like a modular
-per-platform architecture, but **nothing loads them** — not
-`manifest.json`, not any `.html` file, not `content.js`. They're the
-remains of an earlier refactor attempt. Every platform's real extraction
-logic is an `extract<Platform>()` function inside `src/content.js`. Do not
-edit `src/extractors/chatgpt.js` expecting it to affect ChatGPT exports —
-it does nothing. (Worth deleting outright at some point; out of scope for
-most changes.)
+Every platform's extraction logic is an `extract<Platform>()` function
+inside `src/content.js` — there is no `src/extractors/` directory. (One
+existed until 2026-12: the never-loaded remains of an abandoned modular
+refactor, deleted because it shipped in store zips and kept misleading
+people into editing it. Don't reintroduce a parallel module tree without
+actually wiring it into `manifest.json`.)
 
 ## Debug-mode tooling (Settings → toggle "Debug mode")
 
@@ -109,7 +107,7 @@ wrong thing" without needing a maintainer to reproduce it themselves:
 ## Testing
 
 ```
-npm test              # 318 JSDOM tests, no browser needed — run before any commit
+npm test              # JSDOM suite, no browser needed — must end "0 failed"; run before any commit
 ```
 
 Fixtures live in `test/fixtures/`, one real saved HTML page per platform.
