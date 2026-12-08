@@ -14,6 +14,11 @@ new section here in the same commit as the version bump.
 
 ## [Unreleased]
 
+### Changed
+- Notion export keeps formatting: bold, italic, strikethrough, inline code
+  and links arrive as real Notion formatting instead of `**literal**`
+  markdown, nested lists stay nested, and tables become Notion tables.
+
 ## [0.4.35.3] - 2026-11-19
 
 ### Changed
