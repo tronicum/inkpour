@@ -23,12 +23,10 @@ holds shared builder functions (Markdown/DOCX/ZIP/filenames) used by both.
 `scripts/release.sh` is the one place that decides what actually ships in a
 release zip — CI workflows call it rather than re-implementing packaging.
 
-**One trap worth knowing up front:** `src/extractors/`, `src/exporters/`,
-and `src/browser/` look like a clean modular architecture but are dead code
-— nothing loads them. The real per-site logic is the `extract<Platform>()`
-functions inside `content.js`. If you go looking for "where does ChatGPT
-extraction happen" and land in `src/extractors/chatgpt.js`, that's a dead
-end; `grep "function extractChatGPT" src/content.js` instead.
+**Where per-site logic lives:** there's no per-platform module folder — the
+real per-site logic is the `extract<Platform>()` functions inside
+`content.js`. Looking for "where does ChatGPT extraction happen"?
+`grep "function extractChatGPT" src/content.js`.
 
 ## The debug tools you'll actually reach for
 
@@ -52,7 +50,7 @@ zip (the one on GitHub Releases), not just in a dev checkout.
   problem PDF; it tries several paragraph-detection thresholds and shows
   you every candidate result side by side.
 - **The automated test suite** — not a popup/Settings tool, but the one
-  you'll lean on most. `npm test` runs 318 JSDOM-based tests against real
+  you'll lean on most. `npm test` runs 570+ JSDOM-based tests against real
   saved-page fixtures (`test/fixtures/`, one per platform) in a couple of
   seconds, no browser needed. Run it before you start (confirm the baseline
   is green) and after every change — it's what actually proves a DOM fix
@@ -81,7 +79,7 @@ silent terminal. If it's not visible, ask for it explicitly.
 **1. Reproduce, and confirm the baseline is green.**
 ```bash
 git clone https://github.com/tronicum/inkpour.git   # if starting fresh
-cd inkpour && npm test                              # should say "318 passed, 0 failed"
+cd inkpour && npm test                              # should end "N passed, 0 failed"
 ```
 Then load the unpacked extension in the affected browser (`about:debugging`
 on Firefox, `chrome://extensions` → Developer mode → "Load unpacked" on
