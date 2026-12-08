@@ -1151,37 +1151,45 @@ function _htmlDecodeText(s) {
  * Handles: <strong>, <em>, <code>, <del>, <strong><em>, <a href>, plain text.
  * Hyperlinks are registered in _docxLinkMap so buildDocx can emit relationship entries.
  */
-function _htmlInlineToRuns(html) {
-  const TOKEN = /<strong><em>([\s\S]*?)<\/em><\/strong>|<strong>([\s\S]*?)<\/strong>|<em>([\s\S]*?)<\/em>|<code>([\s\S]*?)<\/code>|<del>([\s\S]*?)<\/del>|<u>([\s\S]*?)<\/u>|<a\s+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>|<sup[^>]*>([\s\S]*?)<\/sup>/g;
+function _htmlInlineToRuns(html, inherited = {}) {
+  // Emphasis tags (strong/em/del/u) recurse into their contents with the
+  // formatting merged in, so a footnote marker or link nested inside bold
+  // text (`**Claim[^1]**`) keeps its own superscript/hyperlink treatment
+  // instead of being flattened to plain bold text.
+  const TOKEN = /<(strong|em|del|u)>([\s\S]*?)<\/\1>|<code>([\s\S]*?)<\/code>|<a\s+href="([^"]*)"[^>]*>([\s\S]*?)<\/a>|<sup[^>]*>([\s\S]*?)<\/sup>/g;
+  const EMPHASIS = { strong: { bold: true }, em: { italic: true }, del: { strike: true }, u: { underline: true } };
   let result = '';
   let last   = 0;
   let m;
   while ((m = TOKEN.exec(html)) !== null) {
-    if (m.index > last) result += _wRun(_htmlDecodeText(html.slice(last, m.index)));
-    if      (m[1]) result += _wRun(_htmlDecodeText(m[1]), { bold: true, italic: true });
-    else if (m[2]) result += _wRun(_htmlDecodeText(m[2]), { bold: true });
-    else if (m[3]) result += _wRun(_htmlDecodeText(m[3]), { italic: true });
-    else if (m[4]) result += _wRun(_htmlDecodeText(m[4]), { code: true });
-    else if (m[5]) result += _wRun(_htmlDecodeText(m[5]), { strike: true });
-    else if (m[6]) result += _wRun(_htmlDecodeText(m[6]), { underline: true });
-    else if (m[7] !== undefined) {
+    if (m.index > last) result += _wRun(_htmlDecodeText(html.slice(last, m.index)), inherited);
+    if (m[1]) {
+      if (m[2]) result += _htmlInlineToRuns(m[2], { ...inherited, ...EMPHASIS[m[1]] });
+    }
+    else if (m[3]) result += _wRun(_htmlDecodeText(m[3]), { ...inherited, code: true });
+    else if (m[4] !== undefined) {
       // Hyperlink — register URL, emit <w:hyperlink>. mdToHTML() emits the
       // href HTML-escaped, so decode it back to the real URL here; the
       // relationship part re-escapes it for XML at emission time.
-      const href = _htmlDecodeText(m[7]);
-      const text = _htmlDecodeText(m[8] || href);
+      const href = _htmlDecodeText(m[4]);
+      const text = _htmlDecodeText(m[5] || href);
       const rId  = _docxLinkRId(href);
-      const rPr  = `<w:rPr><w:color w:val="5B5BD6"/><w:u w:val="single"/></w:rPr>`;
+      // CT_RPr child order: b, i, strike, color, u.
+      const rPr  = '<w:rPr>' +
+        (inherited.bold   ? '<w:b/>'      : '') +
+        (inherited.italic ? '<w:i/>'      : '') +
+        (inherited.strike ? '<w:strike/>' : '') +
+        '<w:color w:val="5B5BD6"/><w:u w:val="single"/></w:rPr>';
       result += `<w:hyperlink r:id="${rId}"><w:r>${rPr}<w:t xml:space="preserve">${_xmlEsc(text)}</w:t></w:r></w:hyperlink>`;
     }
     // Footnote marker (mdToHTML step 2b) — its inner <a href="#fn-N"> is an
     // in-document anchor, not an external link, so render plain superscript
     // text rather than registering "#fn-N" as a hyperlink relationship.
-    else if (m[9] !== undefined) result += _wRun(_htmlDecodeText(m[9]), { superscript: true });
+    else if (m[6] !== undefined) result += _wRun(_htmlDecodeText(m[6]), { ...inherited, superscript: true });
     last = m.index + m[0].length;
   }
-  if (last < html.length) result += _wRun(_htmlDecodeText(html.slice(last)));
-  return result || _wRun('');
+  if (last < html.length) result += _wRun(_htmlDecodeText(html.slice(last)), inherited);
+  return result || _wRun('', inherited);
 }
 
 // Per-export link registry — populated during _htmlInlineToRuns, consumed by buildDocx.

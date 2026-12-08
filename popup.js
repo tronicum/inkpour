@@ -648,7 +648,7 @@
         resolveGeminiLinks: userSettings.resolveGeminiLinks !== false,
       });
       if (response?.error && !response.streaming) {
-        setStatus(response.error, 'error');
+        setStatus(extractErrorText(response), 'error');
         return;
       }
       if (response?.streaming) {
@@ -1664,6 +1664,13 @@
 
   // ─── Shared extraction helper ─────────────────────────────────────────────
 
+  /** Content-script error plus its privacy-safe diagnostic line, if any
+   *  (counts and platform/version only — see diagnoseEmptyExtraction() in
+   *  content.js). Shown inline so it lands in bug reports (issue #58). */
+  function extractErrorText(response) {
+    return response.diagnostic ? `${response.error} [${response.diagnostic}]` : response.error;
+  }
+
   async function extractFromPage() {
     // Return cached extraction if available, applying any user title edit
     if (cachedData) {
@@ -1712,7 +1719,7 @@
 
     if (!response)              throw new Error(t('popupStatusNoResponse'));
     if (response.streaming)     throw Object.assign(new Error(response.error), { streaming: true });
-    if (response.error)         throw new Error(response.error);
+    if (response.error)         throw new Error(extractErrorText(response));
     if (!response.messages?.length) throw new Error(t('popupStatusNoMessagesFound'));
 
     // Attach the source tab URL so exports can include it

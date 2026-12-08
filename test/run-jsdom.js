@@ -1012,6 +1012,48 @@ async function main() {
     });
   });
 
+  // ── diagnoseEmptyExtraction (issue #58) ─────────────────────────────────
+  // The one-line diagnostic appended to "No messages found" must identify
+  // platform/version/DOM shape without ever leaking page text or IDs.
+  await suite('diagnoseEmptyExtraction — privacy-safe "No messages found" diagnostic', async () => {
+    const SECRET = 'TopSecretConversationText';
+    const dom = new JSDOM(`<!DOCTYPE html><body>
+      <main><div data-testid="a">${SECRET} one</div><div data-testid="b">${SECRET} two</div>
+      <div class="prose">${SECRET}</div></main></body>`,
+      { url: 'https://chatgpt.com/c/68f0a1b2-1234-5678-9abc-def012345678?q=' + SECRET, runScripts: 'dangerously' });
+    dom.window.__inkpourTestHostname = 'chatgpt.com';
+    dom.window.browser = {
+      runtime: { onMessage: { addListener: () => {} }, id: 't', getManifest: () => ({ version: '9.9.9' }) },
+      i18n: mockI18n(),
+    };
+    dom.window.chrome = dom.window.browser;
+    const s = dom.window.document.createElement('script');
+    s.textContent = CONTENT_JS;
+    dom.window.document.body.appendChild(s);
+    await new Promise(r => setTimeout(r, 50));
+    const diagnose = dom.window.__inkpourDiagnoseEmptyExtraction;
+    assert(typeof diagnose === 'function', '__inkpourDiagnoseEmptyExtraction not exposed');
+    const d = diagnose();
+
+    await test('names platform, version and sanitized path', () => {
+      assert(d.startsWith('chatgpt v9.9.9 /c/<id> '), d);
+    });
+    await test('reports selector hit counts, most frequent first', () => {
+      assert(d.includes('[data-testid]=2'), d);
+      assert(d.includes('.prose=1'), d);
+      assert(d.indexOf('[data-testid]=2') < d.indexOf('.prose=1'), d);
+    });
+    await test('never includes page text, query string, or conversation id', () => {
+      assert(!d.includes(SECRET), d);
+      assert(!d.includes('68f0a1b2'), d);
+      assert(!d.includes('?q='), d);
+    });
+    await test('says so when no known selector matched', () => {
+      dom.window.document.body.innerHTML = '<p>hello</p>';
+      assert(diagnose().endsWith('no known selector matched'), diagnose());
+    });
+  });
+
   // ── getConversationList (Batch 8 history-sidebar enumeration spike) ─────
   // Fixtures mirror the real DOM shapes confirmed live 2026-07 against
   // logged-in ChatGPT and Claude accounts (see planning/TODOs.md Batch 8):
@@ -2607,6 +2649,24 @@ async function main() {
     assert(!text.includes('#fn-'), 'in-document anchor leaked into docx relationships/text');
     assert(text.includes('Target="https://doi.org/10.1111/desc.13432"'), 'source URL hyperlink missing');
     assert(!text.includes('[^'), 'literal footnote syntax left in docx');
+  });
+
+  await test('buildDocx: footnote marker inside bold keeps bold + superscript', () => {
+    const md = '**Claim[^1]** and *more*\n\n[^1]: [Src](https://example.com/src)';
+    const text = new TextDecoder().decode(buildDocx([{ role: 'ChatGPT', content: md }], 'T', 'chatgpt'));
+    assert(/<w:rPr><w:b\/><w:vertAlign w:val="superscript"\/><\/w:rPr><w:t xml:space="preserve">1<\/w:t>/.test(text),
+      'citation inside bold lost its superscript (or bold)');
+    assert(/<w:rPr><w:b\/><\/w:rPr><w:t xml:space="preserve">Claim<\/w:t>/.test(text), 'bold "Claim" run missing');
+    assert(!text.includes('>Claim1<'), 'citation flattened into the bold text');
+    assert(/<w:rPr><w:i\/><\/w:rPr><w:t xml:space="preserve">more<\/w:t>/.test(text), 'plain italic regressed');
+  });
+
+  await test('buildDocx: link inside bold stays a bold hyperlink', () => {
+    const md = 'See **the [docs](https://example.com/docs) here**.';
+    const text = new TextDecoder().decode(buildDocx([{ role: 'ChatGPT', content: md }], 'T', 'chatgpt'));
+    assert(text.includes('Target="https://example.com/docs"'), 'link inside bold not registered as hyperlink');
+    assert(/<w:hyperlink r:id="rId\d+"><w:r><w:rPr><w:b\/><w:color w:val="5B5BD6"\/><w:u w:val="single"\/><\/w:rPr><w:t xml:space="preserve">docs<\/w:t>/.test(text),
+      'hyperlink run inside bold missing bold or link styling');
   });
 
   await test('buildPlainText: footnotes read as [N] with "title (url)" definitions', () => {

@@ -14,6 +14,17 @@ new section here in the same commit as the version bump.
 
 ## [Unreleased]
 
+### Fixed
+- DOCX: citation numbers and links inside bold or italic text keep their
+  superscript/link formatting instead of being flattened into the text.
+- Exporting via the page button, right-click menu or keyboard shortcut no
+  longer fails silently — an error toast now says what went wrong.
+
+### Changed
+- "No messages found" errors now include a short diagnostic line (site,
+  version, page-structure counts — never chat text) to paste into bug
+  reports.
+
 ## [0.4.35.3] - 2026-11-19
 
 ### Changed

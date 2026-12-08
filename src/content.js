@@ -2691,7 +2691,13 @@
       setStatus(api.i18n.getMessage('popupStatusExtracting'), '');
       try {
         const messages = await extractMessages();
-        if (!messages.length) throw new Error(api.i18n.getMessage('contentNoMessagesFound'));
+        if (!messages.length) {
+          // The status line below is truncated to fit the menu; the full
+          // diagnostic goes in a selectable toast (issue #58).
+          const noMsgs = api.i18n.getMessage('contentNoMessagesFound');
+          showToast(noMsgs, 'error', diagnoseEmptyExtraction());
+          throw new Error(noMsgs);
+        }
         const title    = smartenTitle(getCleanTitle(), messages);
         const platform = detectSite();
         const slug     = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
@@ -3139,6 +3145,7 @@
   if (typeof window !== 'undefined' && window.__inkpourTestHostname !== undefined) {
     window.__inkpourHtmlToMarkdown = htmlToMarkdown;
     window.__inkpourBuildDomSkeleton = buildDomSkeleton;
+    window.__inkpourDiagnoseEmptyExtraction = diagnoseEmptyExtraction;
     window.__inkpourGetConversationList = getConversationList;
     window.__inkpourDescribeAncestorChain = describeAncestorChain;
     window.__inkpourBuildProbeReport = buildProbeReport;
@@ -3155,9 +3162,13 @@
 
   // ─── In-page toast notification ───────────────────────────────────────────
 
-  function showToast(text, variant = 'info') {
+  // `detail` (optional) adds a second, smaller, wrapping, selectable line and
+  // keeps the toast up longer — used for the "No messages found" diagnostic
+  // so a user can read/copy it into a bug report (issue #58).
+  function showToast(text, variant = 'info', detail = '') {
     const host = document.createElement('div');
-    host.style.cssText = 'position:fixed;bottom:24px;right:24px;z-index:2147483647;pointer-events:none;';
+    host.style.cssText = 'position:fixed;bottom:24px;right:24px;z-index:2147483647;' +
+      (detail ? 'pointer-events:auto;' : 'pointer-events:none;');
     document.body.appendChild(host);
     const shadow = host.attachShadow({ mode: 'open' });
 
@@ -3186,6 +3197,20 @@
         white-space: nowrap;
       }
       .toast.fade { opacity: 0; transform: translateY(8px); }
+      .toast.has-detail {
+        flex-direction: column;
+        align-items: flex-start;
+        white-space: normal;
+        max-width: min(440px, calc(100vw - 48px));
+      }
+      .detail {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 400;
+        opacity: 0.9;
+        overflow-wrap: anywhere;
+        user-select: text;
+      }
     `;
     shadow.appendChild(styleEl);
 
@@ -3193,13 +3218,23 @@
     toastEl.className = 'toast';
     toastEl.style.background = c.bg;
     toastEl.style.color = c.text;
-    toastEl.textContent = text;
+    if (detail) {
+      toastEl.classList.add('has-detail');
+      const main = document.createElement('div');
+      main.textContent = text;
+      const det = document.createElement('div');
+      det.className = 'detail';
+      det.textContent = detail;
+      toastEl.append(main, det);
+    } else {
+      toastEl.textContent = text;
+    }
     shadow.appendChild(toastEl);
 
     setTimeout(() => {
       toastEl.classList.add('fade');
-      setTimeout(() => document.body.removeChild(host), 450);
-    }, 2800);
+      setTimeout(() => host.remove(), 450);
+    }, detail ? 12000 : 2800);
   }
 
   // ─── Debug info (Settings → Debug mode) ───────────────────────────────────
@@ -3316,6 +3351,35 @@
       selectorCounts,
       domSkeleton:       buildDomSkeleton(document.body),
     };
+  }
+
+  /**
+   * One-line diagnostic appended to the "No messages found" error, so a bug
+   * report carries enough to triage even when nobody turned on Debug mode
+   * (issue #58). Same privacy rules as buildDebugReport(): platform, version,
+   * sanitized path, document state, a visible-text *length*, and selector hit
+   * counts — never any page text.
+   *   e.g. "chatgpt v0.4.35.3 /c/<id> ready=complete text=4.2k · [data-testid]=37 .prose=2"
+   * A tiny text length points at "not loaded / logged out"; plenty of text
+   * with no meaningful hits points at "the site changed its DOM".
+   */
+  function diagnoseEmptyExtraction() {
+    let version = '?';
+    try { version = api.runtime.getManifest().version || '?'; } catch { /* not in an extension context */ }
+    const { path } = sanitizeUrlForDebug(location.href);
+    const len = (document.body?.innerText ?? document.body?.textContent ?? '').trim().length;
+    const text = len >= 1000 ? `${(len / 1000).toFixed(1)}k` : String(len);
+    const hits = [];
+    for (const sel of DEBUG_SELECTOR_CHECKLIST) {
+      let n = 0;
+      try { n = document.querySelectorAll(sel).length; } catch { /* invalid in this engine */ }
+      if (n) hits.push([sel, n]);
+    }
+    hits.sort((a, b) => b[1] - a[1]);
+    const hitStr = hits.length
+      ? hits.slice(0, 6).map(([s, n]) => `${s}=${n}`).join(' ')
+      : 'no known selector matched';
+    return `${detectSite()} v${version} ${path || '/'} ready=${document.readyState} text=${text} · ${hitStr}`;
   }
 
   // ─── Google AI Mode probe (Debug mode) ─────────────────────────────────────
@@ -3558,7 +3622,7 @@
     }
 
     if (msg.action === 'showToast') {
-      showToast(msg.text, msg.variant);
+      showToast(msg.text, msg.variant, msg.detail);
       sendResponse({ ok: true });
       return;
     }
@@ -3613,7 +3677,10 @@
 
     extractMessages().then(messages => {
       if (!messages.length) {
-        sendResponse({ error: 'No messages found. Make sure a chat is open and fully loaded.' });
+        sendResponse({
+          error: 'No messages found. Make sure a chat is open and fully loaded.',
+          diagnostic: diagnoseEmptyExtraction(),
+        });
         return;
       }
       const cleanTitle = smartenTitle(getCleanTitle(), messages);
