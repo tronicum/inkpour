@@ -14,6 +14,17 @@ new section here in the same commit as the version bump.
 
 ## [Unreleased]
 
+### Fixed
+- Numbered lists in HTML, PDF and Word exports count 1, 2, 3 again (they
+  all showed "1."), and nested lists stay nested.
+- Chats with Japanese, Chinese, Russian, Arabic or other non-Latin titles
+  get their real title as the filename instead of "chatgpt-export";
+  umlauts are no longer cut out.
+- Saving to your vault folder no longer overwrites an existing note with
+  the same name — it adds "-2", "-3", ….
+- Keyboard-shortcut and right-click exports work on Firefox, and show an
+  error if a download fails instead of doing nothing.
+
 ## [0.4.35.3] - 2026-11-19
 
 ### Changed

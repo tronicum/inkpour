@@ -150,9 +150,46 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // temporary <a download> click into the active tab via the content script.
 const hasBrowserDownloads = !!(api.downloads && api.downloads.download);
 
+// Turn a data: URL back into a Blob (base64 or percent-encoded payload).
+function dataUrlToBlob(url) {
+  const comma = url.indexOf(',');
+  const meta  = url.slice(5, comma);           // after "data:"
+  const body  = url.slice(comma + 1);
+  const mime  = meta.replace(/;base64$/i, '');
+  if (/;base64$/i.test(meta)) {
+    const bin   = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+  return new Blob([decodeURIComponent(body)], { type: mime });
+}
+
+// Firefox refuses data: URLs in downloads.download() ("Access denied for
+// URL data:…"), but runs this file as an event page where
+// URL.createObjectURL exists — so hand it a blob: URL instead. Chrome's
+// service worker has no createObjectURL and accepts data: URLs, so it keeps
+// those. Failures are surfaced as a toast instead of vanishing.
 function safeDownload(tabId, url, filename) {
   if (hasBrowserDownloads) {
-    api.downloads.download({ url, filename, saveAs: false });
+    let dlUrl = url;
+    if (url.startsWith('data:') && typeof URL.createObjectURL === 'function') {
+      try { dlUrl = URL.createObjectURL(dataUrlToBlob(url)); } catch (_) { dlUrl = url; }
+    }
+    const revoke = () => {
+      if (dlUrl !== url) setTimeout(() => { try { URL.revokeObjectURL(dlUrl); } catch (_) {} }, 60000);
+    };
+    Promise.resolve()
+      .then(() => api.downloads.download({ url: dlUrl, filename, saveAs: false }))
+      .then(revoke, err => {
+        revoke();
+        console.error('[Inkpour] download failed:', err);
+        api.tabs.sendMessage(tabId, {
+          action:  'showToast',
+          text:    `${api.i18n.getMessage('contentStatusExportFailed')}: ${err?.message || err}`,
+          variant: 'error',
+        }).catch(() => {});
+      });
   } else {
     // Safari path: ask content script to do the <a download> trick
     api.tabs.sendMessage(tabId, { action: 'safariDownload', url, filename });

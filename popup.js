@@ -840,7 +840,7 @@
     }
 
     const title = importTitleInput?.value.trim() || t('popupImportDefaultTitle');
-    const filenameSlug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'imported-chat';
+    const filenameSlug = titleToSlug(title) || 'imported-chat';
 
     cachedData = {
       messages,
@@ -1670,7 +1670,7 @@
       const effectiveTitle = getEffectiveTitle(cachedData.title);
       if (effectiveTitle !== cachedData.title) {
         // Re-derive filename slug from custom title
-        const customSlug = effectiveTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+        const customSlug = titleToSlug(effectiveTitle);
         return { ...cachedData, title: effectiveTitle, filename: customSlug };
       }
       return cachedData;

@@ -5731,6 +5731,105 @@ No bullets here at all, just prose under the heading.
     });
   });
 
+  await suite('Code review fixes — high severity', async () => {
+    const docxText = xml => xml.split('</w:p>')
+      .map(p => [...p.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map(m => m[1]).join(''))
+      .filter(Boolean);
+
+    await test('mdToHTML keeps sibling ordered items in one <ol>', () => {
+      const html = mdToHTML('1. a\n2. b\n3. c');
+      assert(html === '<ol><li>a</li><li>b</li><li>c</li></ol>', html);
+    });
+
+    await test('mdToHTML nests a sub-list inside the previous <li>', () => {
+      const html = mdToHTML('- a\n  - b\n  - c\n- d');
+      assert(html === '<ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul>', html);
+    });
+
+    await test('mdToHTML continues numbering after a code block via start=', () => {
+      const html = mdToHTML('1. a\n\n```js\nx\n```\n\n2. b');
+      assert(html.includes('<ol start="2"><li>b</li></ol>'), html);
+    });
+
+    await test('mdToHTML starts a new list when ul/ol switches at the same depth', () => {
+      assert(mdToHTML('- a\n1. b') === '<ul><li>a</li></ul><ol><li>b</li></ol>');
+    });
+
+    await test('DOCX numbers ordered items 1, 2, 3 (not 1, 1, 1)', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('1. a\n2. b\n3. c')));
+      assert(JSON.stringify(t) === JSON.stringify(['1. a', '2. b', '3. c']), JSON.stringify(t));
+    });
+
+    await test('DOCX renders nested lists and keeps the start number', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('- a\n  1. b\n  2. c\n- d\n\nx\n\n5. e')));
+      assert(JSON.stringify(t) === JSON.stringify(['• a', '1. b', '2. c', '• d', 'x', '5. e']), JSON.stringify(t));
+    });
+
+    await test('DOCX indents nested list items further than top-level ones', () => {
+      const xml = _htmlToOOXML(mdToHTML('- a\n  - b'));
+      assert(xml.includes('w:left="440"') && xml.includes('w:left="800"'), xml);
+    });
+
+    await test('DOCX task lists still get ☑/☐', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('- [x] done\n- [ ] open')));
+      assert(JSON.stringify(t) === JSON.stringify(['☑ done', '☐ open']), JSON.stringify(t));
+    });
+
+    await test('titleToSlug keeps non-Latin scripts and umlauts', () => {
+      assert(titleToSlug('量子力学の基礎') === '量子力学の基礎');
+      assert(titleToSlug('Как приготовить борщ') === 'как-приготовить-борщ');
+      assert(titleToSlug('Größenänderung für Bilder') === 'größenänderung-für-bilder');
+      assert(titleToSlug('Hello, World!') === 'hello-world');
+      assert(titleToSlug('') === '');
+    });
+
+    await test('titleToSlug caps at 60 code points without splitting a surrogate pair', () => {
+      const slug = titleToSlug('𝒜'.repeat(80));
+      assert(Array.from(slug).length === 60 && !/[\uD800-\uDBFF]$/.test(slug), slug);
+    });
+
+    await test('content.js and popup.js no longer build ASCII-only slugs', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      for (const [name, src] of [['content.js', CONTENT_JS], ['popup.js', popupJs]]) {
+        assert(!src.includes(".replace(/[^a-z0-9]+/g, '-')"), `${name} still has an [a-z0-9] slug`);
+      }
+      assert(/function titleToSlug\(/.test(CONTENT_JS), 'content.js lacks its titleToSlug copy');
+    });
+
+    await test('buildZip marks entry names as UTF-8 (flag bit 11)', () => {
+      const zip = buildZip([{ name: 'чат.md', content: 'x' }]);
+      const dv  = new DataView(zip.buffer);
+      assert((dv.getUint16(6, true) & 0x0800) !== 0, 'local header lacks UTF-8 flag');
+      const cd = zip.findIndex((_, i) => dv.getUint32(i, true) === 0x02014b50);
+      assert(cd > 0 && (dv.getUint16(cd + 8, true) & 0x0800) !== 0, 'central directory lacks UTF-8 flag');
+    });
+
+    await test('writeFileToVault never overwrites: picks name-2.md, name-3.md', async () => {
+      const existing = new Set(['chat.md', 'chat-2.md']);
+      const written  = [];
+      const dir = {
+        async getFileHandle(name, opts = {}) {
+          if (!existing.has(name) && !opts.create) {
+            const e = new Error('not found'); e.name = 'NotFoundError'; throw e;
+          }
+          existing.add(name);
+          return { async createWritable() { return { async write(c) { written.push([name, c]); }, async close() {} }; } };
+        },
+      };
+      const got = await writeFileToVault(dir, 'chat.md', 'hello');
+      assert(got === 'chat-3.md', got);
+      assert(written.length === 1 && written[0][0] === 'chat-3.md', JSON.stringify(written));
+      assert(await writeFileToVault(dir, 'other.md', 'x') === 'other.md');
+    });
+
+    await test('background safeDownload converts data: URLs to blob: URLs where possible', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(/function dataUrlToBlob\(/.test(bg), 'dataUrlToBlob missing');
+      assert(/URL\.createObjectURL\(dataUrlToBlob\(url\)\)/.test(bg), 'safeDownload does not use blob URLs');
+      assert(/contentStatusExportFailed/.test(bg.slice(bg.indexOf('function safeDownload'))), 'download failures not surfaced');
+    });
+  });
+
   // ─── Results ───────────────────────────────────────────────────────────────
   console.log('\n' + '─'.repeat(50));
   console.log(`Results: ${passed} passed, ${failed} failed`);

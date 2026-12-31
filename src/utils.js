@@ -162,40 +162,44 @@ function mdToHTML(md) {
     return `<ul class="task-list">${items}</ul>`;
   });
 
-  // 7b. Regular lists — group consecutive list lines (supports nested indentation)
+  // 7b. Regular lists — group consecutive list lines (supports nested indentation).
+  //     Siblings share one list; a deeper item opens a list nested inside the
+  //     previous <li>; switching between ordered/unordered at the same depth
+  //     starts a new list. An ordered list keeps its first number via
+  //     `start`, so steps split by a code block continue (3., 4., …) instead
+  //     of restarting at 1.
   md = md.replace(/((?:^[ \t]*(?:\*|-|\d+\.) .+$\n?)+)/gm, match => {
-    const lines = match.trimEnd().split('\n');
-    // Stack: [{depth, ol, html}] — depth=-1 is root sentinel
-    const stack = [{ depth: -1, ol: false, html: '' }];
-    const top = () => stack[stack.length - 1];
-    for (const line of lines) {
-      const indent = (line.match(/^([ \t]*)/) || ['', ''])[1].length;
-      const olM  = line.match(/^[ \t]*(\d+)\. (.*)/);
-      const ulM  = line.match(/^[ \t]*[\*\-] (.*)/);
+    // Stack entries: {depth, ol, start, items: [liInnerHtml]}; index 0 = root.
+    const root  = { depth: -1, out: '' };
+    const stack = [root];
+    const top   = () => stack[stack.length - 1];
+    const close = () => {
+      const l   = stack.pop();
+      const tag = l.ol ? 'ol' : 'ul';
+      const st  = l.ol && l.start !== 1 ? ` start="${l.start}"` : '';
+      const html = `<${tag}${st}>${l.items.map(i => `<li>${i}</li>`).join('')}</${tag}>`;
+      const parent = top();
+      if (parent === root) root.out += html;
+      else if (parent.items.length) parent.items[parent.items.length - 1] += html;
+      else parent.items.push(html);
+    };
+    for (const line of match.trimEnd().split('\n')) {
+      const olM = line.match(/^([ \t]*)(\d+)\. (.*)/);
+      const ulM = line.match(/^([ \t]*)[*-] (.*)/);
       if (!olM && !ulM) continue;
-      const isOl  = !!olM;
-      const text  = olM ? olM[2] : ulM[1];
-      const depth = Math.floor(indent / 2); // 2-space or 4-space indent
-      // Pop deeper levels
-      while (stack.length > 1 && top().depth >= depth) {
-        const closed = stack.pop();
-        top().html += `<${closed.ol ? 'ol' : 'ul'}>${closed.html}</${closed.ol ? 'ol' : 'ul'}>`;
-      }
-      // Push new level if needed
+      const isOl   = !!olM;
+      const indent = (olM ? olM[1] : ulM[1]).replace(/\t/g, '    ').length;
+      const text   = olM ? olM[3] : ulM[2];
+      const depth  = Math.floor(indent / 2); // 2-space or 4-space indent
+      while (stack.length > 1 && top().depth > depth) close();
+      if (stack.length > 1 && top().depth === depth && top().ol !== isOl) close();
       if (top().depth < depth) {
-        stack.push({ depth, ol: isOl, html: '' });
+        stack.push({ depth, ol: isOl, start: isOl ? parseInt(olM[2], 10) : 1, items: [] });
       }
-      top().html += `<li>${text}</li>`;
+      top().items.push(text);
     }
-    // Collapse remaining stack
-    while (stack.length > 1) {
-      const closed = stack.pop();
-      top().html += `<${closed.ol ? 'ol' : 'ul'}>${closed.html}</${closed.ol ? 'ol' : 'ul'}>`;
-    }
-    const root = top();
-    // Determine root tag from first real line
-    const firstOl = /^[ \t]*\d+\./.test(lines[0]);
-    return `<${firstOl ? 'ol' : 'ul'}>${root.html}</${firstOl ? 'ol' : 'ul'}>`;
+    while (stack.length > 1) close();
+    return root.out;
   });
 
   // 8. Paragraphs — split on blank lines, wrap plain text chunks
@@ -850,6 +854,21 @@ function _truncateFilename(name, maxBytes = 180, maxUnits = 120) {
 }
 
 /**
+ * Turn a chat title into the {title} slug handed to buildFilename(): lower
+ * case, runs of anything that isn't a letter/digit/mark (in any script)
+ * collapsed to "-", at most 60 code points. An ASCII-only [a-z0-9] class
+ * here used to turn every CJK/Cyrillic/Arabic title into "" (so every such
+ * chat exported as "<platform>-export") and cut umlauts out of German ones.
+ * content.js has its own copy (it doesn't load utils.js).
+ */
+function titleToSlug(title) {
+  const slug = String(title || '').toLowerCase()
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
+    .replace(/^-+|-+$/g, '');
+  return Array.from(slug).slice(0, 60).join('').replace(/-+$/g, '');
+}
+
+/**
  * Tokens: {platform} {title} {date} {time} {url} {words} {msgcount}
  * {url}      → page hostname
  * {words}    → approximate word count (0 if not provided)
@@ -986,13 +1005,16 @@ function buildZip(files) {
 
   const parts = [], offsets = [];
   let pos = 0;
+  // General-purpose flag bit 11: entry names are UTF-8. Without it, unzip
+  // tools decode names as CP437 and a non-Latin title becomes mojibake.
+  const UTF8_FLAG = 0x0800;
 
   // Local headers + file data
   for (const e of entries) {
     offsets.push(pos);
     const lhBuf = new ArrayBuffer(30 + e.name.length);
     const lh    = new Uint8Array(lhBuf);
-    w32(0x04034b50, 0, lhBuf); w16(20, 4, lhBuf); w16(0, 6, lhBuf);
+    w32(0x04034b50, 0, lhBuf); w16(20, 4, lhBuf); w16(UTF8_FLAG, 6, lhBuf);
     w16(0, 8, lhBuf); w16(dosTime, 10, lhBuf); w16(dosDate, 12, lhBuf);
     w32(e.crc, 14, lhBuf); w32(e.data.length, 18, lhBuf); w32(e.data.length, 22, lhBuf);
     w16(e.name.length, 26, lhBuf); w16(0, 28, lhBuf);
@@ -1009,7 +1031,7 @@ function buildZip(files) {
     const cdBuf = new ArrayBuffer(46 + e.name.length);
     const cd    = new Uint8Array(cdBuf);
     w32(0x02014b50, 0, cdBuf); w16(20, 4, cdBuf); w16(20, 6, cdBuf);
-    w16(0, 8, cdBuf); w16(0, 10, cdBuf); w16(dosTime, 12, cdBuf); w16(dosDate, 14, cdBuf);
+    w16(UTF8_FLAG, 8, cdBuf); w16(0, 10, cdBuf); w16(dosTime, 12, cdBuf); w16(dosDate, 14, cdBuf);
     w32(e.crc, 16, cdBuf); w32(e.data.length, 20, cdBuf); w32(e.data.length, 24, cdBuf);
     w16(e.name.length, 28, cdBuf); w16(0, 30, cdBuf); w16(0, 32, cdBuf);
     w16(0, 34, cdBuf); w16(0, 36, cdBuf); w32(0, 38, cdBuf);
@@ -1343,17 +1365,98 @@ function _wTable(tableHtml, fill = '') {
  * @param {string} html   HTML from mdToHTML()
  * @param {string} fill   hex fill for message background shading (no #)
  */
+/** Index just past the </ul>/</ol> that closes the list opening at `start`. */
+function _balancedListEnd(html, start) {
+  const re = /<(\/?)(?:ul|ol)\b[^>]*>/g;
+  re.lastIndex = start;
+  let depth = 0, m;
+  while ((m = re.exec(html)) !== null) {
+    depth += m[1] ? -1 : 1;
+    if (depth === 0) return re.lastIndex;
+  }
+  return html.length;
+}
+
+/**
+ * Render a (possibly nested) mdToHTML list as indented OOXML paragraphs.
+ * Ordered items are numbered per list, starting at its `start` attribute;
+ * nested levels indent further. Task items (class="task-done|task-open")
+ * get a ☑/☐ symbol.
+ */
+function _wList(html, fill = '') {
+  const out   = [];
+  const stack = [];   // [{ol, n}]
+  let cur     = null; // the <li> paragraph being collected
+  const flush = () => {
+    if (!cur) return;
+    const text = cur.text.trim();
+    if (text || cur.marker) {
+      const left = 440 + 360 * Math.max(0, cur.depth - 1);
+      const ind  = `<w:ind w:left="${left}" w:hanging="${cur.marker ? 280 : 0}"/>`;
+      const cls  = cur.cls || '';
+      if (cls.includes('task-')) {
+        const isDone = cls.includes('task-done');
+        const body   = text.replace(/<span[^>]*>[^<]*<\/span>\s*/g, '');
+        const symbol = _wRun(isDone ? '☑ ' : '☐ ', { color: isDone ? '16A34A' : '9CA3AF' });
+        const runs   = isDone
+          ? _wRun(_htmlDecodeText(body), { strike: true, color: '9CA3AF' })
+          : _htmlInlineToRuns(body);
+        out.push(_wPara(symbol + runs, '', ind, fill));
+      } else {
+        out.push(_wPara((cur.marker ? _wRun(cur.marker) : '') + _htmlInlineToRuns(text), '', ind, fill));
+      }
+    }
+    cur = null;
+  };
+  const TOKEN = /<(ul|ol)\b([^>]*)>|<\/(?:ul|ol)>|<li(?:\s+class="([^"]*)")?>|<\/li>/g;
+  let last = 0, m;
+  while ((m = TOKEN.exec(html)) !== null) {
+    const text = html.slice(last, m.index);
+    if (text.trim()) {
+      if (cur) cur.text += text;
+      else if (stack.length) cur = { depth: stack.length, marker: '', cls: '', text }; // text after a nested list
+    }
+    last = TOKEN.lastIndex;
+    const tok = m[0];
+    if (m[1]) {
+      flush();
+      const st = (m[2] || '').match(/start="(\d+)"/);
+      stack.push({ ol: m[1] === 'ol', n: st ? parseInt(st[1], 10) - 1 : 0 });
+    } else if (/^<\/(?:ul|ol)/.test(tok)) {
+      flush();
+      stack.pop();
+    } else if (/^<li/.test(tok)) {
+      flush();
+      const lvl = stack[stack.length - 1] || { ol: false, n: 0 };
+      lvl.n++;
+      cur = { depth: stack.length, marker: lvl.ol ? `${lvl.n}. ` : '• ', cls: m[3] || '', text: '' };
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return out.join('');
+}
+
 function _htmlToOOXML(html, fill = '') {
   const out = [];
 
   // Tokenise into block-level chunks
-  const BLOCK = /(<details>[\s\S]*?<\/details>|<table[\s\S]*?<\/table>|<pre><code[^>]*>[\s\S]*?<\/code><\/pre>|<ul[^>]*>[\s\S]*?<\/ul>|<ol>[\s\S]*?<\/ol>|<h[1-6]>[\s\S]*?<\/h[1-6]>|<blockquote>[\s\S]*?<\/blockquote>|<hr>|<p>[\s\S]*?<\/p>)/g;
+  const BLOCK = /(<details>[\s\S]*?<\/details>|<table[\s\S]*?<\/table>|<pre><code[^>]*>[\s\S]*?<\/code><\/pre>|<[uo]l\b[^>]*>|<h[1-6]>[\s\S]*?<\/h[1-6]>|<blockquote>[\s\S]*?<\/blockquote>|<hr>|<p>[\s\S]*?<\/p>)/g;
   let last = 0, m;
   const tokens = [];
   while ((m = BLOCK.exec(html)) !== null) {
     const between = html.slice(last, m.index).trim();
     if (between) tokens.push({ raw: between, block: false });
-    tokens.push({ raw: m[0], block: true });
+    let raw = m[0];
+    if (/^<[uo]l\b/.test(raw)) {
+      // Lists nest (<li>…<ul>…</ul></li>), so a lazy regex would stop at the
+      // first inner </ul>: take the balanced extent instead.
+      const end = _balancedListEnd(html, m.index);
+      raw = html.slice(m.index, end);
+      BLOCK.lastIndex = end;
+    }
+    tokens.push({ raw, block: true });
     last = BLOCK.lastIndex;
   }
   const tail = html.slice(last).trim();
@@ -1396,32 +1499,9 @@ function _htmlToOOXML(html, fill = '') {
       continue;
     }
 
-    // ── Unordered list (including task lists) ──
-    if (/^<ul/.test(raw)) {
-      for (const [, cls, c] of raw.matchAll(/<li(?:\s+class="([^"]*)")?>([\s\S]*?)<\/li>/g)) {
-        const isTask = cls && cls.includes('task-');
-        const isDone = cls && cls.includes('task-done');
-        if (isTask) {
-          // Strip the <span class="task-...">☑/☐</span> — use text symbol instead
-          const text = c.replace(/<span[^>]*>[^<]*<\/span>\s*/g, '');
-          const symbol = _wRun(isDone ? '☑ ' : '☐ ', isDone ? { color: '16A34A' } : { color: '9CA3AF' });
-          const content = isDone
-            ? _wRun(_htmlDecodeText(text), { strike: true, color: '9CA3AF' })
-            : _htmlInlineToRuns(text);
-          out.push(_wPara(symbol + content, '', '<w:ind w:left="440" w:hanging="280"/>', fill));
-        } else {
-          out.push(_wPara(_wRun('• ') + _htmlInlineToRuns(c), '', '<w:ind w:left="440" w:hanging="280"/>', fill));
-        }
-      }
-      continue;
-    }
-
-    // ── Ordered list ──
-    if (/^<ol>/.test(raw)) {
-      let idx = 1;
-      for (const [, c] of raw.matchAll(/<li>([\s\S]*?)<\/li>/g)) {
-        out.push(_wPara(_wRun(`${idx++}. `) + _htmlInlineToRuns(c), '', '<w:ind w:left="440" w:hanging="280"/>', fill));
-      }
+    // ── Lists (ordered, unordered, task, nested) ──
+    if (/^<[uo]l\b/.test(raw)) {
+      out.push(_wList(raw, fill));
       continue;
     }
 

@@ -2426,6 +2426,15 @@
 
   // ─── Title helpers ────────────────────────────────────────────────────────
 
+  // Same as titleToSlug() in src/utils.js (not loaded into content scripts):
+  // Unicode-aware, so non-Latin titles don't all collapse to "".
+  function titleToSlug(title) {
+    const slug = String(title || '').toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
+      .replace(/^-+|-+$/g, '');
+    return Array.from(slug).slice(0, 60).join('').replace(/-+$/g, '');
+  }
+
   function getCleanTitle() {
     const rawTitle = document.title.replace(/[<>:"/\\|?*\n]/g, ' ').trim() || 'Chat Export';
     return rawTitle
@@ -2694,7 +2703,7 @@
         if (!messages.length) throw new Error(api.i18n.getMessage('contentNoMessagesFound'));
         const title    = smartenTitle(getCleanTitle(), messages);
         const platform = detectSite();
-        const slug     = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+        const slug     = titleToSlug(title);
         const filename = `${platform}-${slug}`;
         const md       = buildMarkdownInPage(messages, title, location.hostname);
 
@@ -3617,7 +3626,7 @@
         return;
       }
       const cleanTitle = smartenTitle(getCleanTitle(), messages);
-      const slug = cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+      const slug = titleToSlug(cleanTitle);
       const platform = detectSite();
       // Passive Google share-link capture — only meaningful on Gemini/AI
       // Mode, where Google's own native "Share" button lives. See
