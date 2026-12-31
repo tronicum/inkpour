@@ -206,6 +206,10 @@
   const SUPPORTED_HOST_FLAT = Object.values(CHIP_HOSTS).flat();
 
   function isSupportedHost(url) {
+    // manifest.json's content-script patterns are the source of truth; the
+    // chip host list is a fallback if the manifest can't be read.
+    const patterns = contentScriptPatterns(api.runtime.getManifest?.());
+    if (patterns.length) return urlMatchesContentScripts(url, patterns);
     try {
       const { hostname } = new URL(url);
       return SUPPORTED_HOST_FLAT.some(h => hostname === h || hostname.endsWith('.' + h));
@@ -1710,10 +1714,10 @@
     // Show progress hint — auto-scroll can take up to 4 s on long chats
     setStatus(t('popupStatusExtractingMessages'));
     let scrollPollInterval = null;
-    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session) {
+    if (api.storage && api.storage.session) {
       scrollPollInterval = setInterval(async () => {
         try {
-          const data = await chrome.storage.session.get(['inkpourScrolling', 'inkpourScrollMsg']);
+          const data = await api.storage.session.get(['inkpourScrolling', 'inkpourScrollMsg']);
           if (data.inkpourScrolling) setStatus(data.inkpourScrollMsg || t('popupStatusLoadingOlder'), 'info');
         } catch (_) {}
       }, 600);
@@ -1981,7 +1985,11 @@
     };
 
     // Update last-export hint
-    api.storage.local.set({ inkpour_last_export: record });
+    // storage.local is quota-limited and shared with settings: if a large
+    // export doesn't fit, keep the hint without its content.
+    api.storage.local.set({ inkpour_last_export: record })
+      .catch(() => api.storage.local.set({ inkpour_last_export: { ...record, content: '' } }))
+      .catch(err => console.warn('[Inkpour] Could not save last export:', err?.message || err));
     if (lastExportEl) {
       const fmtLabel = format.toUpperCase().replace('-', ' ');
       lastExportEl.textContent = t('popupLastExportJustNow', [data.platform, String(data.messages.length), fmtLabel]);
@@ -2000,8 +2008,14 @@
         words:   (prev.words   || 0) + (record.wordCount || 0),
       };
 
-      api.storage.local.set({ inkpour_history: history, inkpour_lifetime_stats: stats });
-    }).catch(() => {});
+      // Over quota: keep content for the 5 newest entries only, so the
+      // history (and settings sharing the same storage) keeps working.
+      return api.storage.local.set({ inkpour_history: history, inkpour_lifetime_stats: stats })
+        .catch(() => api.storage.local.set({
+          inkpour_history: history.map((h, i) => (i < 5 ? h : { ...h, content: '' })),
+          inkpour_lifetime_stats: stats,
+        }));
+    }).catch(err => console.warn('[Inkpour] Could not save export history:', err?.message || err));
 
     // Also mirror the full record into the uncapped IndexedDB archive (see
     // src/exportArchive.js) so exports survive past the 20-entry rolling

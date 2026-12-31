@@ -429,6 +429,40 @@ function _tocLabel(content, max = 70) {
   return clean.length > max ? `${clean.slice(0, max).trim()}…` : clean;
 }
 
+// ─── Supported-page check ─────────────────────────────────────────────────────
+
+/**
+ * Does `url` match one of the extension's content-script match patterns
+ * (manifest.json `content_scripts[].matches`, e.g. "*://www.google.com/search*")?
+ * The toolbar icon and the popup used hand-kept host lists that drifted from
+ * the manifest (missing duck.ai/chat.qwen.ai, matching all of *.google.com
+ * and huggingface.co); the manifest is the single source of truth.
+ */
+function urlMatchesContentScripts(url, patterns) {
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  return (patterns || []).some(p => {
+    const m = /^(\*|https?):\/\/(\*|\*\.[^/]+|[^/*]+)(\/.*)$/.exec(p);
+    if (!m) return false;
+    const [, scheme, host, pathGlob] = m;
+    if (scheme === '*' ? !/^https?:$/.test(u.protocol) : u.protocol !== scheme + ':') return false;
+    if (host.startsWith('*.')) {
+      const base = host.slice(2);
+      if (u.hostname !== base && !u.hostname.endsWith('.' + base)) return false;
+    } else if (host !== '*' && u.hostname !== host) {
+      return false;
+    }
+    const re = new RegExp('^' + pathGlob.split('*')
+      .map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+    return re.test(u.pathname + u.search);
+  });
+}
+
+/** All content-script match patterns from a manifest object. */
+function contentScriptPatterns(manifest) {
+  return ((manifest && manifest.content_scripts) || []).flatMap(cs => cs.matches || []);
+}
+
 // ─── Markdown builder ─────────────────────────────────────────────────────────
 
 /**
@@ -451,7 +485,9 @@ function buildMarkdown(messages, title, site, opts = {}, sourceUrl = '', shareUr
   const readingMin = Math.max(1, Math.round(wordCount / 200));
 
   if (opts.yamlFrontMatter) {
-    const safeTitle = title.replace(/"/g, '\\"');
+    // YAML double-quoted scalar: escape backslashes before quotes, and keep
+    // it on one line.
+    const safeTitle = String(title).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ');
     const urlLine   = sourceUrl ? `\nsource_url: "${cleanUrl(sourceUrl)}"` : '';
     const shareLine = shareUrl ? `\nshare_url: "${cleanUrl(shareUrl)}"` : '';
     // Base tags: always present when obsidianTags is on.
@@ -1178,13 +1214,15 @@ function _xmlHrefAttr(url) {
  * nodes into plain strings for OOXML runs.
  */
 function _htmlDecodeText(s) {
+  // &amp; last: decoding it first turned a literal "&lt;div&gt;" in chat
+  // text (escaped once more by mdToHTML to &amp;lt;div&amp;gt;) into <div>.
   return s
     .replace(/<[^>]+>/g, '')
-    .replace(/&amp;/g,  '&')
     .replace(/&lt;/g,   '<')
     .replace(/&gt;/g,   '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g,  "'");
+    .replace(/&#39;/g,  "'")
+    .replace(/&amp;/g,  '&');
 }
 
 /**
@@ -1772,11 +1810,11 @@ ${body}
 function _htmlEntitiesDecode(s) {
   return String(s)
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g,  '&')
     .replace(/&lt;/g,   '<')
     .replace(/&gt;/g,   '>')
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g,  "'");
+    .replace(/&#39;/g,  "'")
+    .replace(/&amp;/g,  '&'); // last, so "&amp;lt;" stays "&lt;"
 }
 
 /** Inline HTML (bold/italic/code/links/br) → Markdown, for use inside a block. */

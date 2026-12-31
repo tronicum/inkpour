@@ -33,6 +33,14 @@ if (typeof importScripts === 'function') {
 
 const api = (typeof browser !== 'undefined') ? browser : chrome;
 
+// The content script writes its "Loading older messages…" progress to
+// storage.session for the popup to show. Content scripts can only use
+// storage.session once the background opens it to them (Chrome default is
+// trusted contexts only). Only those two progress keys ever live there.
+try {
+  api.storage?.session?.setAccessLevel?.({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' })?.catch?.(() => {});
+} catch (_) { /* unsupported — the progress hint just doesn't show */ }
+
 // ─── Background health beacon (Debug mode diagnostics) ────────────────────
 // Remote-inspecting a background context on iOS needs a cabled Mac and
 // Safari Web Inspector, which is not a realistic ask for someone running
@@ -464,8 +472,8 @@ api.runtime.onInstalled.addListener(() => {
   // Parent item only appears on supported AI chat pages — reuse the exact
   // match patterns from manifest.json's content_scripts entry (read via the
   // manifest itself, not a separately maintained list) so this can't drift
-  // out of sync the way SUPPORTED_HOSTS below already has (still lists
-  // phind.com, still missing www.meta.ai/arena.ai). Only the parent item
+  // out of sync (the toolbar icon's own host list once did; it now uses the
+  // same patterns, see CONTENT_SCRIPT_PATTERNS). Only the parent item
   // needs documentUrlPatterns: the child items below are only reachable
   // through its submenu, so if the parent doesn't match, they never show.
   const documentUrlPatterns = api.runtime.getManifest()?.content_scripts?.[0]?.matches;
@@ -874,37 +882,14 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 const ICON_DEFAULT = { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png' };
 const ICON_ACTIVE  = { 16: 'icons/icon-16-active.png', 32: 'icons/icon-32-active.png', 48: 'icons/icon-48-active.png', 128: 'icons/icon-128-active.png' };
 
-const SUPPORTED_HOSTS = [
-  'chatgpt.com', 'chat.openai.com',
-  'claude.ai',
-  'gemini.google.com', 'aistudio.google.com',
-  'www.google.com', 'google.com',
-  'copilot.microsoft.com', 'copilot.com', 'www.copilot.com',
-  'grok.com',
-  'console.groq.com',
-  'perplexity.ai',
-  'chat.deepseek.com',
-  'meta.ai', 'www.meta.ai',
-  'chat.mistral.ai',
-  'huggingface.co',
-  'poe.com',
-  'notebooklm.google.com',
-  'kagi.com',
-  'chat.z.ai',
-  'venice.ai',
-  'arena.ai', 'lmarena.ai', 'chat.lmsys.org',
-  'character.ai', 'www.character.ai',
-  'coral.cohere.com',
-  'pi.ai',
-];
+// Same patterns the content script is injected on (manifest.json), not a
+// separately kept host list — that one drifted (see urlMatchesContentScripts).
+const CONTENT_SCRIPT_PATTERNS = contentScriptPatterns(api.runtime.getManifest?.());
 
 function updateBadge(tabId, url) {
   if (!api.action) return; // not available in all browsers/contexts
   let isSupported = false;
-  try {
-    const hostname = new URL(url).hostname;
-    isSupported = SUPPORTED_HOSTS.some(h => hostname === h || hostname.endsWith('.' + h));
-  } catch { /* not a real URL */ }
+  isSupported = urlMatchesContentScripts(url, CONTENT_SCRIPT_PATTERNS);
 
   if (api.action.setIcon) {
     // Firefox MV3 support for per-tab setIcon is recent-ish and some very

@@ -5964,6 +5964,91 @@ No bullets here at all, just prose under the heading.
     });
   });
 
+  await suite('Code review fixes — low severity', async () => {
+    const docxText = xml => [...xml.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map(m => m[1]).join('');
+
+    await test('DOCX keeps a literal "&lt;div&gt;" from chat text as typed', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('write &lt;div&gt; and <b>')));
+      // _xmlEsc re-escapes for XML, so the literal text reads &amp;lt;div&amp;gt;
+      assert(t.includes('&amp;lt;div&amp;gt;') && t.includes('&lt;b&gt;'), t);
+    });
+
+    await test('YAML front matter escapes backslashes and newlines in the title', () => {
+      const md = buildMarkdown([{ role: 'user', content: 'x' }], 'C:\\path "q"\nnext', 'S', { yamlFrontMatter: true });
+      assert(md.includes('title: "C:\\\\path \\"q\\" next"'), md.split('\n').slice(0, 4).join('\n'));
+    });
+
+    await test('urlMatchesContentScripts follows the manifest patterns', () => {
+      const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../manifest.json'), 'utf8'));
+      const P = contentScriptPatterns(manifest);
+      for (const u of ['https://chatgpt.com/c/1', 'https://duck.ai/chat', 'https://chat.qwen.ai/c/x', 'https://www.google.com/search?q=x', 'https://huggingface.co/chat/x']) {
+        assert(urlMatchesContentScripts(u, P), `should match: ${u}`);
+      }
+      for (const u of ['https://www.google.com/maps', 'https://mail.google.com/', 'https://huggingface.co/models', 'not a url']) {
+        assert(!urlMatchesContentScripts(u, P), `should not match: ${u}`);
+      }
+    });
+
+    await test('toolbar icon and popup no longer use hand-kept host lists for support checks', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(!/const SUPPORTED_HOSTS\s*=/.test(bg), 'background still has SUPPORTED_HOSTS');
+      assert(/urlMatchesContentScripts\(url, CONTENT_SCRIPT_PATTERNS\)/.test(bg), 'updateBadge not using manifest patterns');
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/urlMatchesContentScripts\(url, patterns\)/.test(popupJs), 'popup isSupportedHost not using manifest patterns');
+    });
+
+    await test('redaction leaves SSH remotes and env-var reads alone, still redacts literals', () => {
+      assert(redactSecrets('git clone git@github.com:foo/bar.git').findings.length === 0);
+      assert(redactSecrets('const token = process.env.API_TOKEN').findings.length === 0);
+      assert(redactSecrets('mail me at a.b@example.com').findings.length === 1);
+      assert(redactSecrets('token = "hunter2hunter2"').findings.length === 1);
+      assert(redactSecrets('password: "config.auth.secret"').findings.length === 1, 'quoted dotted value must still redact');
+    });
+
+    await test('content.js: AI Mode fallback role, serialized extracts, storage.session via api', () => {
+      assert(!/getAttribute\('data-message-role'\) \|\| el\.getAttribute\('data-q'\) \?/.test(CONTENT_JS), 'precedence bug still present');
+      assert(/function extractMessages\(\)\s*\{\s*const run = _extractQueue\.then/.test(CONTENT_JS), 'extractions not serialized');
+      assert(!CONTENT_JS.includes('(chrome || browser)'), 'content.js bypasses the api shim');
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(/session\?\.setAccessLevel\?\.\(\{ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' \}\)/.test(bg), 'storage.session not opened to content scripts');
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(!popupJs.includes('chrome.storage.session'), 'popup bypasses the api shim');
+    });
+
+    await test('popup history/last-export writes survive a quota error', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/inkpour_last_export: \{ \.\.\.record, content: '' \}/.test(popupJs), 'no last-export quota fallback');
+      assert(/i < 5 \? h : \{ \.\.\.h, content: '' \}/.test(popupJs), 'no history quota fallback');
+    });
+
+    // htmlToMarkdown inline fixes
+    const dom = new JSDOM('<!DOCTYPE html><body><div id="t"></div></body>', { url: 'https://perplexity.ai/search/abc', runScripts: 'dangerously' });
+    const { window } = dom;
+    window.__inkpourTestHostname = 'perplexity.ai';
+    const rt = { onMessage: { addListener: () => {} }, id: 'test' };
+    window.browser = { runtime: rt, i18n: mockI18n() };
+    window.chrome  = { runtime: rt, i18n: mockI18n() };
+    window.HTMLElement.prototype.scrollTo = function () {};
+    window.document.documentElement.scrollTo = function () {};
+    const sc = window.document.createElement('script');
+    sc.textContent = CONTENT_JS;
+    window.document.body.appendChild(sc);
+    await new Promise(r => setTimeout(r, 50));
+    const h2m = html => { const el = window.document.getElementById('t'); el.innerHTML = html; return window.__inkpourHtmlToMarkdown(el).trim(); };
+
+    await test('htmlToMarkdown keeps the space after "<strong>Note: </strong>"', () => {
+      const md = h2m('<p><strong>Note: </strong>text and <em>a </em>b</p>');
+      assert(md === '**Note:** text and *a* b', md);
+    });
+
+    await test('htmlToMarkdown makes relative links absolute and drops javascript: links', () => {
+      const md = h2m('<p><a href="/c/abc">rel</a> <a href="javascript:alert(1)">bad</a> <a href="mailto:x@y.z">mail</a></p>');
+      assert(md.includes('[rel](https://perplexity.ai/c/abc)'), md);
+      assert(!md.includes('javascript:') && md.includes('bad'), md);
+      assert(md.includes('[mail](mailto:x@y.z)'), md);
+    });
+  });
+
   // ─── Results ───────────────────────────────────────────────────────────────
   console.log('\n' + '─'.repeat(50));
   console.log(`Results: ${passed} passed, ${failed} failed`);

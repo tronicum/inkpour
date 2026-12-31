@@ -25,14 +25,20 @@ const _REDACT_PATTERNS = [
   // JWT-shaped tokens: header.payload.signature (base64url segments)
   { type: 'jwt', re: /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g },
   // Email addresses
-  { type: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g },
+  // Not an SSH remote like git@github.com:owner/repo.git (host followed by
+  // ":" and a path, with no space).
+  { type: 'email', re: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b(?!:\S)/g },
   // Generic catch-all: api_key/apikey/secret/token/password (case-insensitive)
   // followed by a separator and a long-ish alphanumeric-ish value. Keeps
   // false positives reasonable by requiring at least 12 chars in the value
   // and some non-trivial character variety (not just repeated letters).
   {
     type: 'generic_secret',
-    re: /\b(?:api[_-]?key|apikey|secret|token|password)\b\s*[:=]\s*['"]?([A-Za-z0-9_\-\/+.]{12,})['"]?/gi,
+    re: /\b(?:api[_-]?key|apikey|secret|token|password)\b\s*[:=]\s*(['"]?)([A-Za-z0-9_\-\/+.]{12,})['"]?/gi,
+    // An unquoted dotted identifier is code reading the secret from
+    // somewhere (process.env.API_TOKEN, config.auth.password), not the
+    // secret itself. A quoted value is a literal and is still redacted.
+    skip: m => !m[1] && /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(m[2]),
   },
 ];
 
@@ -46,7 +52,7 @@ function scanForSecrets(text) {
   const findings = [];
   const claimed = []; // ranges already matched by an earlier (more specific) pattern
 
-  for (const { type, re } of _REDACT_PATTERNS) {
+  for (const { type, re, skip } of _REDACT_PATTERNS) {
     re.lastIndex = 0;
     let m;
     while ((m = re.exec(text)) !== null) {
@@ -54,6 +60,7 @@ function scanForSecrets(text) {
       // matched phrase (label + value) so the redaction removes the value
       // but we report the captured value for clarity; use full match for
       // replacement safety.
+      if (skip && skip(m)) continue;
       const full  = m[0];
       const start = m.index;
       const end   = start + full.length;

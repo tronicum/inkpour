@@ -35,6 +35,17 @@ new section here in the same commit as the version bump.
   in-page button's Markdown export and copy.
 - Shortcut, right-click and in-page exports say why they failed (e.g. the
   AI is still answering) instead of stopping silently.
+- Links in exports are full URLs (relative page links used to be dead), and
+  "javascript:" links are dropped.
+- "**Note:** text" keeps its space after bold/italic text.
+- Secret scrubbing no longer hides `git@github.com:…` remotes or code like
+  `token = process.env.API_TOKEN`.
+- The toolbar icon lights up on exactly the supported sites (now including
+  duck.ai and Qwen, no longer every Google page).
+- Smaller fixes: Word exports keep literal `&lt;` text, Obsidian front matter
+  handles backslashes in titles, Google AI Mode no longer labels some answers
+  as "You", the "Loading older messages…" hint works, and export history
+  copes with a full browser storage.
 
 ## [0.4.35.3] - 2026-11-19
 

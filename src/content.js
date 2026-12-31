@@ -175,23 +175,16 @@
       case 'br': return '\n';
       case 'hr': return '\n\n---\n\n';
 
+      // Edge whitespace goes outside the markers: "<strong>Note: </strong>x"
+      // must become "**Note:** x", not "**Note:**x".
       case 'strong':
-      case 'b': {
-        const inner = children().trim();
-        return inner ? `**${inner}**` : '';
-      }
+      case 'b': return wrapInline(children(), '**');
 
       case 'em':
-      case 'i': {
-        const inner = children().trim();
-        return inner ? `*${inner}*` : '';
-      }
+      case 'i': return wrapInline(children(), '*');
 
       case 'del':
-      case 's': {
-        const inner = children().trim();
-        return inner ? `~~${inner}~~` : '';
-      }
+      case 's': return wrapInline(children(), '~~');
 
       case 'mark': {
         // Highlighted text — render as bold (no universal MD highlight syntax)
@@ -321,9 +314,15 @@
       case 'li': return children();
 
       case 'a': {
-        const href = node.getAttribute('href') || '';
+        const rawHref = (node.getAttribute('href') || '').trim();
         const innerText = children();
-        if (!href || href.startsWith('#')) return innerText;
+        if (!rawHref || rawHref.startsWith('#')) return innerText;
+        // Absolute URL (a relative "/c/abc" is dead outside the page), and
+        // only web/mail links: a javascript:/data: href must not travel into
+        // the Markdown, Gist, Notion or JSON exports.
+        let href = rawHref;
+        try { href = new URL(rawHref, document.baseURI).href; } catch (_) { /* keep raw */ }
+        if (!/^(?:https?|mailto):/i.test(href)) return innerText;
 
         // ── Citation detection ────────────────────────────────────────────
         // Pattern 1: <a href="..."><sup>N</sup></a>   (Perplexity, academic)
@@ -467,6 +466,14 @@
 
       default: return children();
     }
+  }
+
+  function wrapInline(text, marker) {
+    const inner = text.trim();
+    if (!inner) return text.replace(/\S/g, '') ? ' ' : '';
+    const lead  = /^\s/.test(text) ? ' ' : '';
+    const trail = /\s$/.test(text) ? ' ' : '';
+    return `${lead}${marker}${inner}${marker}${trail}`;
   }
 
   function convertList(listEl, ordered, depth = 0) {
@@ -881,7 +888,7 @@
     let reachedBottom = false;
     let sweepFailed = false;
 
-    try { await (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+    await setScrollProgress(true);
 
     try {
       jumpTo(0);
@@ -920,7 +927,7 @@
       // exception skipped both, leaving the page scrolled wherever the sweep
       // had reached and the indicator stuck on (found in Copilot's review of #37).
       try { jumpTo(originalTop); } catch (_) {}
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: false, inkpourScrollMsg: '' }); } catch (_) {}
+      await setScrollProgress(false);
     }
 
     if (sweepFailed || !byKey.size) return extractClaude();
@@ -2172,7 +2179,11 @@
       if (!messages.length) {
         const turns = document.querySelectorAll('[data-q], [data-message-role], [class*="conversation-turn"]');
         turns.forEach(el => {
-          const role = el.getAttribute('data-message-role') || el.getAttribute('data-q') ? 'You' : 'Gemini';
+          // (was `a || b ? 'You' : 'Gemini'`, which labelled every turn that
+          // had any data-message-role — assistant ones included — as "You")
+          const msgRole = el.getAttribute('data-message-role');
+          const isUser  = msgRole ? /^(user|human|query)$/i.test(msgRole) : el.hasAttribute('data-q');
+          const role    = isUser ? 'You' : 'Gemini';
           const c = htmlToMarkdown(el).trim();
           if (c) messages.push({ role, content: c });
         });
@@ -2272,7 +2283,7 @@
       // Bail if the container doesn't support scrolling (e.g. test environment)
       if (typeof container.scrollTo !== 'function') return;
 
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+      await setScrollProgress(true);
 
       container.scrollTo({ top: 0, behavior: 'smooth' });
 
@@ -2288,14 +2299,14 @@
           } else {
             stableCount = 0;
             prevHeight  = h;
-            try { (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+            setScrollProgress(true);
             container.scrollTo({ top: 0, behavior: 'smooth' }); // keep scrolling as content loads
           }
         }, 350);
         setTimeout(() => { clearInterval(check); resolve(); }, 4000);
       });
 
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: false, inkpourScrollMsg: '' }); } catch (_) {}
+      await setScrollProgress(false);
 
       // Restore scroll position so the user still sees the bottom of the chat
       container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
@@ -2397,9 +2408,34 @@
     });
   }
 
+  // "Loading older messages…" progress for the popup, via storage.session
+  // (opened to content scripts by background.js). Best-effort: never throws
+  // or leaves an unhandled rejection.
+  function setScrollProgress(scrolling) {
+    try {
+      const p = api.storage?.session?.set({
+        inkpourScrolling: !!scrolling,
+        inkpourScrollMsg: scrolling ? 'Loading older messages…' : '',
+      });
+      return Promise.resolve(p).catch(() => {});
+    } catch (_) {
+      return Promise.resolve();
+    }
+  }
+
   // ─── Main extraction dispatcher ───────────────────────────────────────────
 
-  async function extractMessages() {
+  // Overlapping extractions (popup + shortcut, or a double click) shared the
+  // module-level _footnoteOffset and scroll sweep, so the second one numbered
+  // its footnotes after the first's. Run them one at a time.
+  let _extractQueue = Promise.resolve();
+  function extractMessages() {
+    const run = _extractQueue.then(() => extractMessagesNow());
+    _extractQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function extractMessagesNow() {
     // Reset the cross-message footnote counter for this extraction pass (see
     // _footnoteOffset above htmlToMarkdown) so [^N] numbers stay unique across
     // the whole exported document without carrying over from a previous
