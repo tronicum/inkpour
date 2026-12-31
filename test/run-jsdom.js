@@ -5830,6 +5830,140 @@ No bullets here at all, just prose under the heading.
     });
   });
 
+  await suite('Code review fixes — medium severity', async () => {
+    // Boot content.js in a bare JSDOM to reach its test hooks.
+    async function bootContent(bodyHtml) {
+      const dom = new JSDOM(`<!DOCTYPE html><body>${bodyHtml}</body>`, { url: 'https://perplexity.ai/', runScripts: 'dangerously' });
+      const { window } = dom;
+      window.__inkpourTestHostname = 'perplexity.ai';
+      const mockRuntime = { onMessage: { addListener: () => {} }, id: 'test' };
+      window.browser = { runtime: mockRuntime, i18n: mockI18n() };
+      window.chrome  = { runtime: mockRuntime, i18n: mockI18n() };
+      window.HTMLElement.prototype.scrollTo = function () {};
+      window.document.documentElement.scrollTo = function () {};
+      const s = window.document.createElement('script');
+      s.textContent = CONTENT_JS;
+      window.document.body.appendChild(s);
+      await new Promise(r => setTimeout(r, 50));
+      return window;
+    }
+
+    // ── mdToHTML (finding #4) ──
+    await test('mdToHTML leaves i++ / ++i alone (no ++underline++ rule)', () => {
+      const html = mdToHTML('Use i++ instead of ++i');
+      assert(!html.includes('<u>') && html.includes('i++ instead of ++i'), html);
+    });
+
+    await test('mdToHTML does not apply emphasis inside inline code', () => {
+      const html = mdToHTML('Try `a*b*c` and *em*');
+      assert(html.includes('<code>a*b*c</code>') && html.includes('<em>em</em>'), html);
+    });
+
+    await test('mdToHTML keeps balanced parentheses in link URLs', () => {
+      const html = mdToHTML('See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) ok');
+      assert(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Foo</a> ok'), html);
+      assert(mdToHTML('(see [x](https://a.b/c))').includes('<a href="https://a.b/c">x</a>)'));
+    });
+
+    await test('mdToHTML keeps c++/c# fence languages and longer fences', () => {
+      assert(mdToHTML('```c++\nint x;\n```') === '<pre><code class="lang-c++">int x;</code></pre>');
+      const html = mdToHTML('````md\n```js\nx\n```\n````');
+      assert(html === '<pre><code class="lang-md">```js\nx\n```</code></pre>', html);
+    });
+
+    await test('mdToHTML keeps bare ">" lines inside one blockquote', () => {
+      const html = mdToHTML('> **Thinking**\n>\n> line one\n>\n> line two');
+      assert(html === '<blockquote><strong>Thinking</strong><br><br>line one<br><br>line two</blockquote>', html);
+      assert(!html.includes('&gt;'), html);
+    });
+
+    await test('mdToHTML restores <br> inside table cells only', () => {
+      const html = mdToHTML('| A |\n|---|\n| x<br>y |\n\nraw <br> text');
+      assert(html.includes('<td>x<br>y</td>'), html);
+      assert(html.includes('raw &lt;br&gt; text'), html);
+    });
+
+    await test('ZIP export writes c++ / c# / long-fence snippets', () => {
+      const { files } = buildZipExport([{ role: 'assistant',
+        content: '```c++\nint x;\n```\n```c#\nvar y;\n```\n````md\n```js\nx\n```\n````' }], 't', 's', {}, '', '');
+      const names = files.map(f => f.name).slice(1);
+      assert(JSON.stringify(names) === JSON.stringify(['snippet-1.cpp', 'snippet-1.cs', 'snippet-1.md']), JSON.stringify(names));
+      assert(files[3].content === '```js\nx\n```\n', JSON.stringify(files[3].content));
+    });
+
+    await test('Notion and plain-text paths accept longer fences', () => {
+      const blocks = markdownToNotionBlocks('````md\n```js\nx\n```\n````\nafter');
+      assert(blocks.length === 2 && blocks[0].type === 'code', JSON.stringify(blocks.map(b => b.type)));
+      assert(stripMarkdownSyntax('````\n```js\nx\n```\n````') === '    ```js\n    x\n    ```');
+    });
+
+    // ── htmlToMarkdown (finding #5) ──
+    const w = await bootContent('<div id="t"></div>');
+    const h2m = html => { const el = w.document.getElementById('t'); el.innerHTML = html; return w.__inkpourHtmlToMarkdown(el).trim(); };
+
+    await test('htmlToMarkdown fences code containing ``` with a longer fence', () => {
+      const md = h2m('<pre><code class="language-md">```js\nx\n```</code></pre>');
+      assert(md === '````md\n```js\nx\n```\n````', md);
+      assert(mdToHTML(md).includes('```js'), 'mdToHTML lost the inner fence');
+    });
+
+    await test('htmlToMarkdown keeps every nested list of an <li>, once', () => {
+      const md = h2m('<ul><li>a<ul><li>b</li></ul><ol><li>c</li></ol></li></ul>');
+      assert(md === '* a\n  * b\n  1. c', md);
+      const wrapped = h2m('<ul><li><div>a<ul><li>b</li></ul></div></li></ul>');
+      assert(wrapped === '* a\n  * b', wrapped);
+    });
+
+    await test('htmlToMarkdown honours <ol start>', () => {
+      assert(h2m('<ol start="4"><li>x</li><li>y</li></ol>') === '4. x\n5. y');
+    });
+
+    await test('htmlToMarkdown keeps multi-line table cells on one row', () => {
+      const md = h2m('<table><tr><th>A</th></tr><tr><td><p>one</p><p>two</p></td></tr></table>');
+      const rows = md.split('\n');
+      assert(rows.length === 3 && rows[2] === '| one<br>two |', md);
+    });
+
+    // ── debug report (finding #6) ──
+    await test('debug skeleton prints values only for allowlisted attributes', () => {
+      const el = w.document.getElementById('t');
+      el.innerHTML = '<a aria-label="Divorce lawyer options" data-q="my secret search" id="how-to-file" role="link" data-testid="history-item">x</a>';
+      const sk = w.__inkpourBuildDomSkeleton(el);
+      assert(!sk.includes('Divorce') && !sk.includes('secret') && !sk.includes('how-to-file'), sk);
+      assert(sk.includes('role="link"') && sk.includes('data-testid="history-item"'), sk);
+      assert(/aria-label(?!=)/.test(sk) && /\bid(?!=)/.test(sk), sk);
+    });
+
+    await test('Report Bug caps the issue URL length', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/MAX_ISSUE_URL\s*=\s*\d+/.test(popupJs) && /\(truncated\)/.test(popupJs), 'no issue URL cap');
+    });
+
+    // ── scrub gate (finding #7), background (#8, #10), webhook (#9) ──
+    await test('Copy as plain text and the in-page MD export apply the local scrub', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      const copyTxt = popupJs.slice(popupJs.indexOf("copyTxtBtn.addEventListener('click'"), popupJs.indexOf("popupStatusTextCopied"));
+      assert(copyTxt.includes('applyLocalScrub('), 'copy-txt skips applyLocalScrub');
+      const runExport = CONTENT_JS.slice(CONTENT_JS.indexOf('async function runExport('), CONTENT_JS.indexOf('async function runBgExport('));
+      assert(/_scrubLocalExports/.test(runExport) && /redactSecrets/.test(runExport), 'in-page export skips the scrub');
+    });
+
+    await test('background guards contextMenus.onClicked and toasts failed extractions', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(!/^api\.contextMenus\.onClicked/m.test(bg), 'unguarded contextMenus.onClicked');
+      assert(/api\.contextMenus\?\.onClicked\?\.addListener/.test(bg), 'guarded listener missing');
+      assert((bg.match(/toastExtractFailure\(/g) || []).length >= 5, 'not every export path reports failures');
+    });
+
+    await test('webhook failures are logged, not swallowed', () => {
+      for (const f of ['../background.js', '../popup.js']) {
+        const src = fs.readFileSync(path.resolve(__dirname, f), 'utf8');
+        assert(!src.includes('}).catch(() => {}); // best-effort'), `${f} still swallows webhook errors`);
+        assert(src.includes('Webhook request failed'), `${f} lacks webhook failure log`);
+      }
+    });
+  });
+
   // ─── Results ───────────────────────────────────────────────────────────────
   console.log('\n' + '─'.repeat(50));
   console.log(`Results: ${passed} passed, ${failed} failed`);

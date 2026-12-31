@@ -198,6 +198,17 @@ function safeDownload(tabId, url, filename) {
   }
 }
 
+// ─── Extraction failure feedback ──────────────────────────────────────────
+// Shortcut, right-click and in-page exports have no status UI of their own:
+// after the "Extracting…" toast, a failed or empty extraction (still
+// generating, no chat open, content script missing) used to just stop. Say
+// why instead. `err` is a thrown sendMessage error, `response` the content
+// script's { error, streaming } reply.
+function toastExtractFailure(tabId, response, err) {
+  const text = response?.error || err?.message || api.i18n.getMessage('contentNoMessagesFound');
+  api.tabs.sendMessage(tabId, { action: 'showToast', text: '✗ ' + text, variant: 'error' }).catch(() => {});
+}
+
 // ─── Downloads subfolder helper ───────────────────────────────────────────
 // obsidianVault takes precedence over downloadSubfolder when set.
 function withSubfolder(settings, filename) {
@@ -251,8 +262,8 @@ api.runtime.onMessage.addListener((message, sender) => {
       // reason, the export itself must not be blocked by it.
       api.tabs.sendMessage(tabId, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
       response = await api.tabs.sendMessage(tabId, { action: 'extract' });
-    } catch { return; }
-    if (!response?.messages?.length) return;
+    } catch (err) { toastExtractFailure(tabId, null, err); return; }
+    if (!response?.messages?.length) { toastExtractFailure(tabId, response); return; }
 
     const stored   = await api.storage.local.get('inkpour_settings');
     const settings = Object.assign(
@@ -503,7 +514,11 @@ api.runtime.onInstalled.addListener(() => {
   });
 });
 
-api.contextMenus.onClicked.addListener(async (info, tab) => {
+// Guarded like contextMenus.create above: Firefox Android and Safari iOS
+// have no contextMenus, and an unguarded access here threw at top level,
+// so every listener registered after it (commands, shortcut relay, icon
+// updates) was never added.
+api.contextMenus?.onClicked?.addListener(async (info, tab) => {
   if (!tab?.id || !info.menuItemId.startsWith('inkpour-')) return;
   if (info.menuItemId === 'inkpour-parent') return;
   recordBgEvent('contextMenu:' + info.menuItemId);
@@ -514,10 +529,11 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     // right-click menu has no status UI of its own either.
     api.tabs.sendMessage(tab.id, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
     response = await api.tabs.sendMessage(tab.id, { action: 'extract' });
-  } catch {
+  } catch (err) {
+    toastExtractFailure(tab.id, null, err);
     return;
   }
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   const stored   = await api.storage.local.get('inkpour_settings');
   const settings = Object.assign(
@@ -624,7 +640,12 @@ async function doWebhook(settings, format, response, wordCount, tabId) {
     method:  'POST',
     headers: { 'Content-Type': 'application/json' },
     body:    JSON.stringify(record),
-  }).catch(() => {}); // best-effort
+  })
+    // Best-effort, but not silent: a rejected fetch is usually CORS (the
+    // endpoint must answer the preflight, as there is no host permission
+    // for arbitrary webhook hosts) and an HTTP error is the endpoint's.
+    .then(res => { if (!res.ok) console.warn('[Inkpour] Webhook returned HTTP', res.status, url); })
+    .catch(err => console.warn('[Inkpour] Webhook request failed (network or CORS):', err?.message || err, url));
 }
 
 // ─── GitHub Gist upload helper ────────────────────────────────────────────
@@ -716,10 +737,10 @@ async function runCommand(command) {
     api.tabs.sendMessage(tab.id, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
     response = await api.tabs.sendMessage(tab.id, { action: 'extract' });
   } catch {
-    return; // not a supported page
+    return; // not a supported page (no content script to show a toast either)
   }
 
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   // Load user settings so keyboard shortcuts respect all preferences
   const stored   = await api.storage.local.get('inkpour_settings');

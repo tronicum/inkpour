@@ -303,7 +303,12 @@
           }
         }
         const code = (codeEl ?? node).textContent;
-        return `\n\n\`\`\`${lang}\n${code.trimEnd()}\n\`\`\`\n\n`;
+        // Fence longer than the longest backtick run inside the code, so code
+        // that itself contains ``` (e.g. a Markdown sample) can't close the
+        // block early. utils.js's fence regexes accept any length ≥ 3.
+        const longestRun = Math.max(0, ...(code.match(/`+/g) || []).map(r => r.length));
+        const fence = '`'.repeat(Math.max(3, longestRun + 1));
+        return `\n\n${fence}${lang}\n${code.trimEnd()}\n${fence}\n\n`;
       }
 
       case 'blockquote': {
@@ -466,17 +471,30 @@
 
   function convertList(listEl, ordered, depth = 0) {
     const indent = '  '.repeat(depth);
+    const start  = ordered ? (parseInt(listEl.getAttribute('start'), 10) || 1) : 1;
     return Array.from(listEl.children)
       .filter(el => el.tagName.toLowerCase() === 'li')
       .map((li, i) => {
-        const nested = li.querySelector('ul, ol');
-        const bullet  = ordered ? `${i + 1}.` : '*';
-        const inlineNodes = Array.from(li.childNodes).filter(
-          n => !(n.nodeType === Node.ELEMENT_NODE && ['ul', 'ol'].includes(n.tagName.toLowerCase()))
-        );
-        const inlineText = inlineNodes.map(convertNode).join('').trim();
-        let result = `${indent}${bullet} ${inlineText}`;
-        if (nested) {
+        const bullet = ordered ? `${start + i}.` : '*';
+        // Split the item into its inline text and every nested list, in
+        // order. Wrappers that contain a list (li > div > ul) are walked
+        // through rather than converted whole — converting them would emit
+        // the list a second time inside the item text.
+        const inlineParts = [];
+        const nestedLists = [];
+        const walk = nodes => {
+          for (const n of nodes) {
+            if (n.nodeType === Node.ELEMENT_NODE) {
+              const tag = n.tagName.toLowerCase();
+              if (tag === 'ul' || tag === 'ol') { nestedLists.push(n); continue; }
+              if (n.querySelector('ul, ol')) { walk(n.childNodes); continue; }
+            }
+            inlineParts.push(convertNode(n));
+          }
+        };
+        walk(li.childNodes);
+        let result = `${indent}${bullet} ${inlineParts.join('').trim()}`;
+        for (const nested of nestedLists) {
           result += '\n' + convertList(nested, nested.tagName.toLowerCase() === 'ol', depth + 1);
         }
         return result;
@@ -488,7 +506,10 @@
     const rows = Array.from(table.querySelectorAll('tr'));
     if (!rows.length) return '';
     const toRow = tr =>
-      Array.from(tr.querySelectorAll('th, td')).map(c => convertNode(c).replace(/\|/g, '\\|').trim());
+      Array.from(tr.querySelectorAll('th, td')).map(c => convertNode(c).replace(/\|/g, '\\|').trim()
+        // A cell with <br> or several <p> would put raw newlines in the row
+        // and break the table: keep the breaks as <br> (GFM-compatible).
+        .replace(/[ \t]*\n+[ \t]*/g, '<br>'));
     const header = toRow(rows[0]);
     const body   = rows.slice(1).map(toRow);
     // Detect numeric columns: if every non-empty body cell in a column looks like a number → right-align
@@ -2701,11 +2722,14 @@
       try {
         const messages = await extractMessages();
         if (!messages.length) throw new Error(api.i18n.getMessage('contentNoMessagesFound'));
-        const title    = smartenTitle(getCleanTitle(), messages);
+        // "Scrub local exports" applies here too, same as the popup and the
+        // per-message copy buttons (redact.js is loaded ahead of this file).
+        const scrub    = s => (_scrubLocalExports && typeof redactSecrets === 'function') ? redactSecrets(s).cleaned : s;
+        const title    = scrub(smartenTitle(getCleanTitle(), messages));
         const platform = detectSite();
         const slug     = titleToSlug(title);
         const filename = `${platform}-${slug}`;
-        const md       = buildMarkdownInPage(messages, title, location.hostname);
+        const md       = scrub(buildMarkdownInPage(messages, title, location.hostname));
 
         if (action === 'md') {
           downloadInPage(md, `${filename}.md`, 'text/markdown;charset=utf-8');
@@ -3254,8 +3278,8 @@
   /**
    * Structural skeleton of the DOM: tag names, class names, and a safe subset
    * of attributes (data-, aria-, role, id — the kind of thing selectors match
-   * against), with every attribute value over 40 chars or containing
-   * sentence-like spacing blanked to just its name, and every text node
+   * against), printing a value only for the DEBUG_VALUE_ATTRS allowlist (and
+   * only when short and not sentence-like), and every text node
    * reduced to a bare character count. No message content, ever. Depth- and
    * size-capped so pasting it somewhere (or a future bot parsing it) stays
    * manageable on very long chats.
@@ -3263,6 +3287,27 @@
   // maxDepth was 25 until ChatGPT's octane UI (issue #58) put assistant text
   // at depth 26 — the report showed its wrapper as an empty element. Cut-off
   // subtrees are now marked explicitly so a cap can't pass for "empty".
+  // Attributes whose VALUE the debug report may print. Everything else
+  // (aria-label, id, other data-*) shows its name only: a length/punctuation
+  // heuristic let short content through — ChatGPT's sidebar puts chat titles
+  // in aria-label, markdown renderers derive heading ids from heading text,
+  // and sites stash queries in data-*. These are enumerations or app-defined
+  // hooks, never user text.
+  const DEBUG_VALUE_ATTRS = new Set([
+    'role', 'jsname', 'data-testid', 'data-message-author-role',
+    'data-message-role', 'data-message-type', 'data-role', 'data-state',
+    'aria-hidden', 'aria-expanded', 'aria-level', 'aria-live', 'aria-busy',
+    'aria-selected', 'aria-haspopup', 'aria-current', 'aria-pressed',
+    'aria-checked', 'aria-disabled', 'aria-modal', 'aria-orientation',
+  ]);
+
+  function debugAttr(attr) {
+    const name = attr.name.toLowerCase();
+    const show = DEBUG_VALUE_ATTRS.has(name) && attr.value &&
+      attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
+    return show ? `${attr.name}="${attr.value}"` : attr.name;
+  }
+
   function buildDomSkeleton(root, maxDepth = 40, maxChars = 150000) {
     let out = '';
     let truncated = false;
@@ -3272,8 +3317,7 @@
       for (const attr of el.attributes) {
         if (attr.name === 'class') continue; // handled separately below
         if (!/^(data-|aria-|role$|id$)/i.test(attr.name)) continue;
-        const looksSafe = attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
-        parts.push(looksSafe && attr.value ? `${attr.name}="${attr.value}"` : attr.name);
+        parts.push(debugAttr(attr));
       }
       return parts.join(' ');
     }
@@ -3403,8 +3447,7 @@
       for (const attr of node.attributes) {
         if (attr.name === 'class') continue;
         if (!/^(data-|aria-|role$|id$|jsname$)/i.test(attr.name)) continue;
-        const looksSafe = attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
-        attrs.push(looksSafe && attr.value ? `${attr.name}="${attr.value}"` : attr.name);
+        attrs.push(debugAttr(attr));
       }
       chain.push(`<${tag}${cls}${attrs.length ? ' ' + attrs.join(' ') : ''}>`);
       node = node.parentElement;

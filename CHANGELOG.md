@@ -24,6 +24,17 @@ new section here in the same commit as the version bump.
   the same name — it adds "-2", "-3", ….
 - Keyboard-shortcut and right-click exports work on Firefox, and show an
   error if a download fails instead of doing nothing.
+- HTML, PDF and Word exports no longer mangle `i++`, emphasis inside inline
+  code, Wikipedia links with parentheses, C++/C# code blocks, or quotes and
+  thinking blocks with several paragraphs.
+- Code that itself contains ``` no longer breaks out of its code block;
+  nested lists and table cells with line breaks come through intact.
+- "Copy debug info" / "Report a bug" no longer include short page text such
+  as chat titles, and the bug-report link fits GitHub's length limit.
+- "Scrub local exports" now also covers "Copy as plain text" and the
+  in-page button's Markdown export and copy.
+- Shortcut, right-click and in-page exports say why they failed (e.g. the
+  AI is still answering) instead of stopping silently.
 
 ## [0.4.35.3] - 2026-11-19
 

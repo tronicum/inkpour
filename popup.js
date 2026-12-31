@@ -1041,12 +1041,13 @@
     setLoading(copyTxtBtn, true);
     try {
       const data  = await extractFromPage();
-      const msgs  = getSelectedMessages(data.messages);
+      // Same "Scrub local exports" gate as every other local export path.
+      const { msgs, title } = applyLocalScrub(getSelectedMessages(data.messages), data.title);
       const notes = getExportNotes();
-      const txt   = stripMarkdownSyntax(notesBlockMD(notes)) + buildPlainText(msgs, data.title, data.site, userSettings, data.sourceUrl);
+      const txt   = stripMarkdownSyntax(notesBlockMD(notes)) + buildPlainText(msgs, title, data.site, userSettings, data.sourceUrl);
       await navigator.clipboard.writeText(txt);
       setStatus(t('popupStatusTextCopied'), 'success');
-      saveLastExport('copy-txt', data, txt);
+      saveLastExport('copy-txt', { ...data, messages: msgs }, txt);
     } catch (err) {
       setStatus(err.message, err.streaming ? 'warning' : 'error');
     } finally {
@@ -1621,9 +1622,31 @@
         } catch { /* fall through with the inline report */ }
       }
 
-      const url = `https://github.com/${INKPOUR_REPO}/issues/new`
+      // GitHub rejects new-issue URLs much past ~8k characters, and a real
+      // page's skeleton is far bigger. Over the limit, cut the skeleton to
+      // what fits and put the full report on the clipboard to paste in.
+      const MAX_ISSUE_URL = 7500;
+      const issueUrl = b => `https://github.com/${INKPOUR_REPO}/issues/new`
         + `?title=${encodeURIComponent(title)}`
-        + `&body=${encodeURIComponent(body)}`;
+        + `&body=${encodeURIComponent(b)}`;
+      let url = issueUrl(body);
+      if (url.length > MAX_ISSUE_URL) {
+        let copied = false;
+        try { await navigator.clipboard.writeText(formatDebugReportMarkdown(report)); copied = true; } catch { /* no clipboard */ }
+        const note = copied
+          ? '_The DOM skeleton was too long for the issue link and is cut short above. The full report is on your clipboard: please paste it below._'
+          : '_The DOM skeleton was too long for the issue link and is cut short above. Please use "Copy debug info" and paste the full report below._';
+        const bodyWith = n => formatDebugReportMarkdown({
+          ...report, domSkeleton: report.domSkeleton.slice(0, n) + '\n… (truncated)',
+        }) + '\n\n' + note;
+        let lo = 0, hi = report.domSkeleton.length;
+        while (lo < hi) { // longest skeleton prefix that still fits
+          const mid = Math.ceil((lo + hi) / 2);
+          if (issueUrl(bodyWith(mid)).length <= MAX_ISSUE_URL) lo = mid; else hi = mid - 1;
+        }
+        body = bodyWith(lo);
+        url  = issueUrl(body);
+      }
       await api.tabs.create({ url });
       clearStatus();
     } catch (err) {
@@ -2022,7 +2045,12 @@
       method:  'POST',
       headers: { 'Content-Type': 'application/json' },
       body:    JSON.stringify({ source: 'inkpour', ...payload }),
-    }).catch(() => {}); // best-effort
+    })
+      // Best-effort, but not silent: a rejected fetch is usually CORS (the
+      // endpoint must answer the preflight, as there is no host permission
+      // for arbitrary webhook hosts) and an HTTP error is the endpoint's.
+      .then(res => { if (!res.ok) console.warn('[Inkpour] Webhook returned HTTP', res.status, url); })
+      .catch(err => console.warn('[Inkpour] Webhook request failed (network or CORS):', err?.message || err, url));
   }
 
   /**

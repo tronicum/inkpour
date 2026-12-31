@@ -79,7 +79,10 @@ function mdToHTML(md) {
   //    Their contents are escaped here and parked behind a \x00BLK marker that
   //    the whole-string escape in step 1b leaves untouched.
   const blocks = [];
-  md = md.replace(/```(\w*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+  //    The fence may be longer than three backticks (htmlToMarkdown uses a
+  //    longer one when the code itself contains ```); it closes on the same
+  //    length. The language tag may contain + # . - (c++, c#, objective-c).
+  md = md.replace(/(`{3,})([^\s`]*)[^\S\n]*\n?([\s\S]*?)\1(?!`)/g, (_, _fence, lang, code) => {
     const idx = blocks.length;
     blocks.push(`<pre><code class="lang-${esc(lang)}">${esc(code.trimEnd())}</code></pre>`);
     return `\x00BLK${idx}\x00`;
@@ -95,8 +98,14 @@ function mdToHTML(md) {
   //     `> ` marker is now `&gt; ` (handled in step 6).
   md = esc(md);
 
-  // 2. Inline code (text already escaped by step 1b)
-  md = md.replace(/`([^`\n]+)`/g, (_, c) => `<code>${c}</code>`);
+  // 2. Inline code (text already escaped by step 1b). Parked behind a
+  //    \x00COD marker like the fenced blocks, so the emphasis/link rules
+  //    below never run inside it (`a*b*c` must not become a<em>b</em>c).
+  const inlineCode = [];
+  md = md.replace(/`([^`\n]+)`/g, (_, c) => {
+    inlineCode.push(`<code>${c}</code>`);
+    return `\x00COD${inlineCode.length - 1}\x00`;
+  });
 
   // 2b. Citation footnotes (issue #5). content.js emits GFM-style `[^N]`
   //     markers plus `[^N]: [title](url)` lines in a trailing Sources block;
@@ -117,8 +126,8 @@ function mdToHTML(md) {
   md = md.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
   md = md.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
   md = md.replace(/~~(.+?)~~/g, '<del>$1</del>');
-  md = md.replace(/\+\+(.+?)\+\+/g, '<u>$1</u>');
-  md = md.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, text, url) => {
+  // A URL may contain one level of balanced parentheses: …/wiki/Foo_(bar)
+  md = md.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (_, text, url) => {
     const href = safeHref(url);
     return href ? `<a href="${href}">${text}</a>` : text;
   });
@@ -127,11 +136,15 @@ function mdToHTML(md) {
   md = md.replace(/^---$/gm, '<hr>');
 
   // 6. Blockquotes — group consecutive "> " lines into one <blockquote>
-  //    (the marker reads as "&gt; " here because of the escape in step 1b)
-  md = md.replace(/((?:^&gt; .+$\n?)+)/gm, match => {
+  //    (the marker reads as "&gt; " here because of the escape in step 1b).
+  //    A bare ">" line is a paragraph break inside the quote — multi-
+  //    paragraph quotes and <details>/thinking blocks emit them — so it
+  //    stays part of the same quote as an empty line.
+  md = md.replace(/((?:^&gt;(?:[ \t].*)?$\n?)+)/gm, match => {
     const inner = match.trim().split('\n')
-      .map(l => l.replace(/^&gt; /, '').trim())
-      .join('<br>');
+      .map(l => l.replace(/^&gt;[ \t]?/, '').trim())
+      .join('<br>')
+      .replace(/^(?:<br>)+|(?:<br>)+$/g, '');
     return `<blockquote>${inner}</blockquote>\n`;
   });
 
@@ -141,9 +154,12 @@ function mdToHTML(md) {
     const dataRows = lines.filter(l => !/^\|[\s\-:|]+\|/.test(l));
     if (dataRows.length < 1) return match;
     const [hdr, ...body] = dataRows;
-    const ths = hdr.split('|').slice(1, -1).map(c => `<th>${c.trim()}</th>`).join('');
+    // htmlToMarkdown keeps line breaks inside a cell as a literal <br>
+    // (escaped to &lt;br&gt; by step 1b) — restore just that one tag.
+    const cell = c => c.trim().replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+    const ths = hdr.split('|').slice(1, -1).map(c => `<th>${cell(c)}</th>`).join('');
     const trs = body.map(row => {
-      const tds = row.split('|').slice(1, -1).map(c => `<td>${c.trim()}</td>`).join('');
+      const tds = row.split('|').slice(1, -1).map(c => `<td>${cell(c)}</td>`).join('');
       return `<tr>${tds}</tr>`;
     }).join('');
     return `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
@@ -221,6 +237,7 @@ function mdToHTML(md) {
   }).filter(Boolean).join('\n');
 
   // 9. Restore code blocks
+  md = md.replace(/\x00COD(\d+)\x00/g, (_, i) => inlineCode[+i]);
   md = md.replace(/\x00BLK(\d+)\x00/g, (_, i) => blocks[+i]);
 
   return md;
@@ -513,12 +530,12 @@ function stripMarkdownSyntax(md) {
   // Fenced code blocks first: pull them out so nothing below mangles code
   // content, drop the fences + language tag, keep the code indented 4 spaces.
   const codeBlocks = [];
-  text = text.replace(/```[^\n]*\n?([\s\S]*?)```/g, (_, code) => {
+  text = text.replace(/(`{3,})[^\n]*\n?([\s\S]*?)\1(?!`)/g, (_, _fence, code) => {
     const indented = code.replace(/\n+$/, '').split('\n').map(l => `    ${l}`).join('\n');
     codeBlocks.push(indented);
     return `\u0000CODE${codeBlocks.length - 1}\u0000`;
   });
-  text = text.replace(/^```[^\n]*$/gm, ''); // stray unclosed fence line
+  text = text.replace(/^`{3,}[^\n]*$/gm, ''); // stray unclosed fence line
 
   // Inline code: keep the content, drop the backticks.
   // Citation footnotes (issue #5): "[^N]: …" definition → "[N] …", "[^N]" →
@@ -700,7 +717,7 @@ function markdownToNotionBlocks(markdown) {
   const QUOTE_RE    = /^>\s?(.*)$/;
   const UL_RE       = /^[*-]\s+(.*)$/;
   const OL_RE       = /^\d+\.\s+(.*)$/;
-  const FENCE_RE    = /^```\s*([\w+#.-]*)\s*$/;
+  const FENCE_RE    = /^(`{3,})\s*([\w+#.-]*)\s*$/;
   const HR_RE       = /^-{3,}$/;
 
   while (i < lines.length) {
@@ -710,10 +727,11 @@ function markdownToNotionBlocks(markdown) {
     const fenceMatch = line.match(FENCE_RE);
     if (fenceMatch) {
       flushParagraph();
-      const lang = fenceMatch[1];
+      const lang = fenceMatch[2];
+      const closeRe = new RegExp('^' + fenceMatch[1] + '`*\\s*$'); // same or longer fence
       const codeLines = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -1066,7 +1084,8 @@ const _CODE_EXT = {
   cpp: 'cpp', 'c++': 'cpp', c: 'c', css: 'css', scss: 'scss', sass: 'sass',
   html: 'html', xml: 'xml', svg: 'svg', sql: 'sql', json: 'json',
   yaml: 'yml', yml: 'yml', toml: 'toml', markdown: 'md', md: 'md',
-  r: 'r', ruby: 'rb', rb: 'rb', php: 'php', cs: 'cs', csharp: 'cs',
+  r: 'r', ruby: 'rb', rb: 'rb', php: 'php', cs: 'cs', csharp: 'cs', 'c#': 'cs',
+  'objective-c': 'm', objc: 'm',
 };
 
 /**
@@ -1078,14 +1097,14 @@ function buildZipExport(messages, title, site, opts, sourceUrl, shareUrl) {
   const files = [{ name: 'chat.md', content: md }];
 
   const counters      = {};
-  const codeBlockRe   = /```(\w*)\n([\s\S]*?)```/g;
+  const codeBlockRe   = /(`{3,})([^\s`]*)[^\n]*\n([\s\S]*?)\1(?!`)/g;
 
   for (const { content } of messages) {
     codeBlockRe.lastIndex = 0;
     let m;
     while ((m = codeBlockRe.exec(content)) !== null) {
-      const lang = (m[1] || '').toLowerCase();
-      const code = m[2].trimEnd();
+      const lang = (m[2] || '').toLowerCase();
+      const code = m[3].trimEnd();
       if (!code) continue;
       const ext = _CODE_EXT[lang] || 'txt';
       counters[ext] = (counters[ext] || 0) + 1;
@@ -1330,7 +1349,7 @@ function _wTable(tableHtml, fill = '') {
     const cells = [];
     const tdRe = /<t[dh][^>]*>([\s\S]*?)<\/t[dh]>/g;
     let cm;
-    while ((cm = tdRe.exec(m[1])) !== null) cells.push(cm[1]);
+    while ((cm = tdRe.exec(m[1])) !== null) cells.push(cm[1].replace(/<br\s*\/?>/gi, ' '));
     if (cells.length) rows.push(cells);
   }
   if (!rows.length) return '';
