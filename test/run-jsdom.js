@@ -5731,6 +5731,324 @@ No bullets here at all, just prose under the heading.
     });
   });
 
+  await suite('Code review fixes — high severity', async () => {
+    const docxText = xml => xml.split('</w:p>')
+      .map(p => [...p.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map(m => m[1]).join(''))
+      .filter(Boolean);
+
+    await test('mdToHTML keeps sibling ordered items in one <ol>', () => {
+      const html = mdToHTML('1. a\n2. b\n3. c');
+      assert(html === '<ol><li>a</li><li>b</li><li>c</li></ol>', html);
+    });
+
+    await test('mdToHTML nests a sub-list inside the previous <li>', () => {
+      const html = mdToHTML('- a\n  - b\n  - c\n- d');
+      assert(html === '<ul><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ul>', html);
+    });
+
+    await test('mdToHTML continues numbering after a code block via start=', () => {
+      const html = mdToHTML('1. a\n\n```js\nx\n```\n\n2. b');
+      assert(html.includes('<ol start="2"><li>b</li></ol>'), html);
+    });
+
+    await test('mdToHTML starts a new list when ul/ol switches at the same depth', () => {
+      assert(mdToHTML('- a\n1. b') === '<ul><li>a</li></ul><ol><li>b</li></ol>');
+    });
+
+    await test('DOCX numbers ordered items 1, 2, 3 (not 1, 1, 1)', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('1. a\n2. b\n3. c')));
+      assert(JSON.stringify(t) === JSON.stringify(['1. a', '2. b', '3. c']), JSON.stringify(t));
+    });
+
+    await test('DOCX renders nested lists and keeps the start number', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('- a\n  1. b\n  2. c\n- d\n\nx\n\n5. e')));
+      assert(JSON.stringify(t) === JSON.stringify(['• a', '1. b', '2. c', '• d', 'x', '5. e']), JSON.stringify(t));
+    });
+
+    await test('DOCX indents nested list items further than top-level ones', () => {
+      const xml = _htmlToOOXML(mdToHTML('- a\n  - b'));
+      assert(xml.includes('w:left="440"') && xml.includes('w:left="800"'), xml);
+    });
+
+    await test('DOCX task lists still get ☑/☐', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('- [x] done\n- [ ] open')));
+      assert(JSON.stringify(t) === JSON.stringify(['☑ done', '☐ open']), JSON.stringify(t));
+    });
+
+    await test('titleToSlug keeps non-Latin scripts and umlauts', () => {
+      assert(titleToSlug('量子力学の基礎') === '量子力学の基礎');
+      assert(titleToSlug('Как приготовить борщ') === 'как-приготовить-борщ');
+      assert(titleToSlug('Größenänderung für Bilder') === 'größenänderung-für-bilder');
+      assert(titleToSlug('Hello, World!') === 'hello-world');
+      assert(titleToSlug('') === '');
+    });
+
+    await test('titleToSlug caps at 60 code points without splitting a surrogate pair', () => {
+      const slug = titleToSlug('𝒜'.repeat(80));
+      assert(Array.from(slug).length === 60 && !/[\uD800-\uDBFF]$/.test(slug), slug);
+    });
+
+    await test('content.js and popup.js no longer build ASCII-only slugs', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      for (const [name, src] of [['content.js', CONTENT_JS], ['popup.js', popupJs]]) {
+        assert(!src.includes(".replace(/[^a-z0-9]+/g, '-')"), `${name} still has an [a-z0-9] slug`);
+      }
+      assert(/function titleToSlug\(/.test(CONTENT_JS), 'content.js lacks its titleToSlug copy');
+    });
+
+    await test('buildZip marks entry names as UTF-8 (flag bit 11)', () => {
+      const zip = buildZip([{ name: 'чат.md', content: 'x' }]);
+      const dv  = new DataView(zip.buffer);
+      assert((dv.getUint16(6, true) & 0x0800) !== 0, 'local header lacks UTF-8 flag');
+      const cd = zip.findIndex((_, i) => dv.getUint32(i, true) === 0x02014b50);
+      assert(cd > 0 && (dv.getUint16(cd + 8, true) & 0x0800) !== 0, 'central directory lacks UTF-8 flag');
+    });
+
+    await test('writeFileToVault never overwrites: picks name-2.md, name-3.md', async () => {
+      const existing = new Set(['chat.md', 'chat-2.md']);
+      const written  = [];
+      const dir = {
+        async getFileHandle(name, opts = {}) {
+          if (!existing.has(name) && !opts.create) {
+            const e = new Error('not found'); e.name = 'NotFoundError'; throw e;
+          }
+          existing.add(name);
+          return { async createWritable() { return { async write(c) { written.push([name, c]); }, async close() {} }; } };
+        },
+      };
+      const got = await writeFileToVault(dir, 'chat.md', 'hello');
+      assert(got === 'chat-3.md', got);
+      assert(written.length === 1 && written[0][0] === 'chat-3.md', JSON.stringify(written));
+      assert(await writeFileToVault(dir, 'other.md', 'x') === 'other.md');
+    });
+
+    await test('background safeDownload converts data: URLs to blob: URLs where possible', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(/function dataUrlToBlob\(/.test(bg), 'dataUrlToBlob missing');
+      assert(/URL\.createObjectURL\(dataUrlToBlob\(url\)\)/.test(bg), 'safeDownload does not use blob URLs');
+      assert(/contentStatusExportFailed/.test(bg.slice(bg.indexOf('function safeDownload'))), 'download failures not surfaced');
+    });
+  });
+
+  await suite('Code review fixes — medium severity', async () => {
+    // Boot content.js in a bare JSDOM to reach its test hooks.
+    async function bootContent(bodyHtml) {
+      const dom = new JSDOM(`<!DOCTYPE html><body>${bodyHtml}</body>`, { url: 'https://perplexity.ai/', runScripts: 'dangerously' });
+      const { window } = dom;
+      window.__inkpourTestHostname = 'perplexity.ai';
+      const mockRuntime = { onMessage: { addListener: () => {} }, id: 'test' };
+      window.browser = { runtime: mockRuntime, i18n: mockI18n() };
+      window.chrome  = { runtime: mockRuntime, i18n: mockI18n() };
+      window.HTMLElement.prototype.scrollTo = function () {};
+      window.document.documentElement.scrollTo = function () {};
+      const s = window.document.createElement('script');
+      s.textContent = CONTENT_JS;
+      window.document.body.appendChild(s);
+      await new Promise(r => setTimeout(r, 50));
+      return window;
+    }
+
+    // ── mdToHTML (finding #4) ──
+    await test('mdToHTML leaves i++ / ++i alone (no ++underline++ rule)', () => {
+      const html = mdToHTML('Use i++ instead of ++i');
+      assert(!html.includes('<u>') && html.includes('i++ instead of ++i'), html);
+    });
+
+    await test('mdToHTML does not apply emphasis inside inline code', () => {
+      const html = mdToHTML('Try `a*b*c` and *em*');
+      assert(html.includes('<code>a*b*c</code>') && html.includes('<em>em</em>'), html);
+    });
+
+    await test('mdToHTML keeps balanced parentheses in link URLs', () => {
+      const html = mdToHTML('See [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) ok');
+      assert(html.includes('<a href="https://en.wikipedia.org/wiki/Foo_(bar)">Foo</a> ok'), html);
+      assert(mdToHTML('(see [x](https://a.b/c))').includes('<a href="https://a.b/c">x</a>)'));
+    });
+
+    await test('mdToHTML keeps c++/c# fence languages and longer fences', () => {
+      assert(mdToHTML('```c++\nint x;\n```') === '<pre><code class="lang-c++">int x;</code></pre>');
+      const html = mdToHTML('````md\n```js\nx\n```\n````');
+      assert(html === '<pre><code class="lang-md">```js\nx\n```</code></pre>', html);
+    });
+
+    await test('mdToHTML keeps bare ">" lines inside one blockquote', () => {
+      const html = mdToHTML('> **Thinking**\n>\n> line one\n>\n> line two');
+      assert(html === '<blockquote><strong>Thinking</strong><br><br>line one<br><br>line two</blockquote>', html);
+      assert(!html.includes('&gt;'), html);
+    });
+
+    await test('mdToHTML restores <br> inside table cells only', () => {
+      const html = mdToHTML('| A |\n|---|\n| x<br>y |\n\nraw <br> text');
+      assert(html.includes('<td>x<br>y</td>'), html);
+      assert(html.includes('raw &lt;br&gt; text'), html);
+    });
+
+    await test('ZIP export writes c++ / c# / long-fence snippets', () => {
+      const { files } = buildZipExport([{ role: 'assistant',
+        content: '```c++\nint x;\n```\n```c#\nvar y;\n```\n````md\n```js\nx\n```\n````' }], 't', 's', {}, '', '');
+      const names = files.map(f => f.name).slice(1);
+      assert(JSON.stringify(names) === JSON.stringify(['snippet-1.cpp', 'snippet-1.cs', 'snippet-1.md']), JSON.stringify(names));
+      assert(files[3].content === '```js\nx\n```\n', JSON.stringify(files[3].content));
+    });
+
+    await test('Notion and plain-text paths accept longer fences', () => {
+      const blocks = markdownToNotionBlocks('````md\n```js\nx\n```\n````\nafter');
+      assert(blocks.length === 2 && blocks[0].type === 'code', JSON.stringify(blocks.map(b => b.type)));
+      assert(stripMarkdownSyntax('````\n```js\nx\n```\n````') === '    ```js\n    x\n    ```');
+    });
+
+    // ── htmlToMarkdown (finding #5) ──
+    const w = await bootContent('<div id="t"></div>');
+    const h2m = html => { const el = w.document.getElementById('t'); el.innerHTML = html; return w.__inkpourHtmlToMarkdown(el).trim(); };
+
+    await test('htmlToMarkdown fences code containing ``` with a longer fence', () => {
+      const md = h2m('<pre><code class="language-md">```js\nx\n```</code></pre>');
+      assert(md === '````md\n```js\nx\n```\n````', md);
+      assert(mdToHTML(md).includes('```js'), 'mdToHTML lost the inner fence');
+    });
+
+    await test('htmlToMarkdown keeps every nested list of an <li>, once', () => {
+      const md = h2m('<ul><li>a<ul><li>b</li></ul><ol><li>c</li></ol></li></ul>');
+      assert(md === '* a\n  * b\n  1. c', md);
+      const wrapped = h2m('<ul><li><div>a<ul><li>b</li></ul></div></li></ul>');
+      assert(wrapped === '* a\n  * b', wrapped);
+    });
+
+    await test('htmlToMarkdown honours <ol start>', () => {
+      assert(h2m('<ol start="4"><li>x</li><li>y</li></ol>') === '4. x\n5. y');
+    });
+
+    await test('htmlToMarkdown keeps multi-line table cells on one row', () => {
+      const md = h2m('<table><tr><th>A</th></tr><tr><td><p>one</p><p>two</p></td></tr></table>');
+      const rows = md.split('\n');
+      assert(rows.length === 3 && rows[2] === '| one<br>two |', md);
+    });
+
+    // ── debug report (finding #6) ──
+    await test('debug skeleton prints values only for allowlisted attributes', () => {
+      const el = w.document.getElementById('t');
+      el.innerHTML = '<a aria-label="Divorce lawyer options" data-q="my secret search" id="how-to-file" role="link" data-testid="history-item">x</a>';
+      const sk = w.__inkpourBuildDomSkeleton(el);
+      assert(!sk.includes('Divorce') && !sk.includes('secret') && !sk.includes('how-to-file'), sk);
+      assert(sk.includes('role="link"') && sk.includes('data-testid="history-item"'), sk);
+      assert(/aria-label(?!=)/.test(sk) && /\bid(?!=)/.test(sk), sk);
+    });
+
+    await test('Report Bug caps the issue URL length', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/MAX_ISSUE_URL\s*=\s*\d+/.test(popupJs) && /\(truncated\)/.test(popupJs), 'no issue URL cap');
+    });
+
+    // ── scrub gate (finding #7), background (#8, #10), webhook (#9) ──
+    await test('Copy as plain text and the in-page MD export apply the local scrub', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      const copyTxt = popupJs.slice(popupJs.indexOf("copyTxtBtn.addEventListener('click'"), popupJs.indexOf("popupStatusTextCopied"));
+      assert(copyTxt.includes('applyLocalScrub('), 'copy-txt skips applyLocalScrub');
+      const runExport = CONTENT_JS.slice(CONTENT_JS.indexOf('async function runExport('), CONTENT_JS.indexOf('async function runBgExport('));
+      assert(/_scrubLocalExports/.test(runExport) && /redactSecrets/.test(runExport), 'in-page export skips the scrub');
+    });
+
+    await test('background guards contextMenus.onClicked and toasts failed extractions', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(!/^api\.contextMenus\.onClicked/m.test(bg), 'unguarded contextMenus.onClicked');
+      assert(/api\.contextMenus\?\.onClicked\?\.addListener/.test(bg), 'guarded listener missing');
+      assert((bg.match(/toastExtractFailure\(/g) || []).length >= 5, 'not every export path reports failures');
+    });
+
+    await test('webhook failures are logged, not swallowed', () => {
+      for (const f of ['../background.js', '../popup.js']) {
+        const src = fs.readFileSync(path.resolve(__dirname, f), 'utf8');
+        assert(!src.includes('}).catch(() => {}); // best-effort'), `${f} still swallows webhook errors`);
+        assert(src.includes('Webhook request failed'), `${f} lacks webhook failure log`);
+      }
+    });
+  });
+
+  await suite('Code review fixes — low severity', async () => {
+    const docxText = xml => [...xml.matchAll(/<w:t[^>]*>([^<]*)<\/w:t>/g)].map(m => m[1]).join('');
+
+    await test('DOCX keeps a literal "&lt;div&gt;" from chat text as typed', () => {
+      const t = docxText(_htmlToOOXML(mdToHTML('write &lt;div&gt; and <b>')));
+      // _xmlEsc re-escapes for XML, so the literal text reads &amp;lt;div&amp;gt;
+      assert(t.includes('&amp;lt;div&amp;gt;') && t.includes('&lt;b&gt;'), t);
+    });
+
+    await test('YAML front matter escapes backslashes and newlines in the title', () => {
+      const md = buildMarkdown([{ role: 'user', content: 'x' }], 'C:\\path "q"\nnext', 'S', { yamlFrontMatter: true });
+      assert(md.includes('title: "C:\\\\path \\"q\\" next"'), md.split('\n').slice(0, 4).join('\n'));
+    });
+
+    await test('urlMatchesContentScripts follows the manifest patterns', () => {
+      const manifest = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../manifest.json'), 'utf8'));
+      const P = contentScriptPatterns(manifest);
+      for (const u of ['https://chatgpt.com/c/1', 'https://duck.ai/chat', 'https://chat.qwen.ai/c/x', 'https://www.google.com/search?q=x', 'https://huggingface.co/chat/x']) {
+        assert(urlMatchesContentScripts(u, P), `should match: ${u}`);
+      }
+      for (const u of ['https://www.google.com/maps', 'https://mail.google.com/', 'https://huggingface.co/models', 'not a url']) {
+        assert(!urlMatchesContentScripts(u, P), `should not match: ${u}`);
+      }
+    });
+
+    await test('toolbar icon and popup no longer use hand-kept host lists for support checks', () => {
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(!/const SUPPORTED_HOSTS\s*=/.test(bg), 'background still has SUPPORTED_HOSTS');
+      assert(/urlMatchesContentScripts\(url, CONTENT_SCRIPT_PATTERNS\)/.test(bg), 'updateBadge not using manifest patterns');
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/urlMatchesContentScripts\(url, patterns\)/.test(popupJs), 'popup isSupportedHost not using manifest patterns');
+    });
+
+    await test('redaction leaves SSH remotes and env-var reads alone, still redacts literals', () => {
+      assert(redactSecrets('git clone git@github.com:foo/bar.git').findings.length === 0);
+      assert(redactSecrets('const token = process.env.API_TOKEN').findings.length === 0);
+      assert(redactSecrets('mail me at a.b@example.com').findings.length === 1);
+      assert(redactSecrets('token = "hunter2hunter2"').findings.length === 1);
+      assert(redactSecrets('password: "config.auth.secret"').findings.length === 1, 'quoted dotted value must still redact');
+    });
+
+    await test('content.js: AI Mode fallback role, serialized extracts, storage.session via api', () => {
+      assert(!/getAttribute\('data-message-role'\) \|\| el\.getAttribute\('data-q'\) \?/.test(CONTENT_JS), 'precedence bug still present');
+      assert(/function extractMessages\(\)\s*\{\s*const run = _extractQueue\.then/.test(CONTENT_JS), 'extractions not serialized');
+      assert(!CONTENT_JS.includes('(chrome || browser)'), 'content.js bypasses the api shim');
+      const bg = fs.readFileSync(path.resolve(__dirname, '../background.js'), 'utf8');
+      assert(/session\?\.setAccessLevel\?\.\(\{ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' \}\)/.test(bg), 'storage.session not opened to content scripts');
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(!popupJs.includes('chrome.storage.session'), 'popup bypasses the api shim');
+    });
+
+    await test('popup history/last-export writes survive a quota error', () => {
+      const popupJs = fs.readFileSync(path.resolve(__dirname, '../popup.js'), 'utf8');
+      assert(/inkpour_last_export: \{ \.\.\.record, content: '' \}/.test(popupJs), 'no last-export quota fallback');
+      assert(/i < 5 \? h : \{ \.\.\.h, content: '' \}/.test(popupJs), 'no history quota fallback');
+    });
+
+    // htmlToMarkdown inline fixes
+    const dom = new JSDOM('<!DOCTYPE html><body><div id="t"></div></body>', { url: 'https://perplexity.ai/search/abc', runScripts: 'dangerously' });
+    const { window } = dom;
+    window.__inkpourTestHostname = 'perplexity.ai';
+    const rt = { onMessage: { addListener: () => {} }, id: 'test' };
+    window.browser = { runtime: rt, i18n: mockI18n() };
+    window.chrome  = { runtime: rt, i18n: mockI18n() };
+    window.HTMLElement.prototype.scrollTo = function () {};
+    window.document.documentElement.scrollTo = function () {};
+    const sc = window.document.createElement('script');
+    sc.textContent = CONTENT_JS;
+    window.document.body.appendChild(sc);
+    await new Promise(r => setTimeout(r, 50));
+    const h2m = html => { const el = window.document.getElementById('t'); el.innerHTML = html; return window.__inkpourHtmlToMarkdown(el).trim(); };
+
+    await test('htmlToMarkdown keeps the space after "<strong>Note: </strong>"', () => {
+      const md = h2m('<p><strong>Note: </strong>text and <em>a </em>b</p>');
+      assert(md === '**Note:** text and *a* b', md);
+    });
+
+    await test('htmlToMarkdown makes relative links absolute and drops javascript: links', () => {
+      const md = h2m('<p><a href="/c/abc">rel</a> <a href="javascript:alert(1)">bad</a> <a href="mailto:x@y.z">mail</a></p>');
+      assert(md.includes('[rel](https://perplexity.ai/c/abc)'), md);
+      assert(!md.includes('javascript:') && md.includes('bad'), md);
+      assert(md.includes('[mail](mailto:x@y.z)'), md);
+    });
+  });
+
   // ─── Results ───────────────────────────────────────────────────────────────
   console.log('\n' + '─'.repeat(50));
   console.log(`Results: ${passed} passed, ${failed} failed`);

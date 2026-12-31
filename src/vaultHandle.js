@@ -116,17 +116,41 @@ async function ensureReadWritePermission(dirHandle) {
 }
 
 /**
- * Write a text payload to `filename` inside the vault directory, creating
- * the file if it doesn't exist yet (overwrites if it does).
- *
- * Not unit-testable under JSDOM — there is no real FileSystemFileHandle /
- * FileSystemWritableFileStream implementation to run this against — but it's
- * a thin, direct wrapper around the three documented File System Access
- * calls, so there's little logic here to get wrong independently of that.
+ * First free name for `filename` in the vault: the name itself, else
+ * "name-2.ext", "name-3.ext", … — the same "never clobber" behaviour as the
+ * Downloads API's default. Two different chats with the same title used to
+ * silently overwrite each other's note.
  */
-async function writeFileToVault(dirHandle, filename, contents) {
+async function uniqueVaultFilename(dirHandle, filename) {
+  const dot  = filename.lastIndexOf('.');
+  const base = dot > 0 ? filename.slice(0, dot) : filename;
+  const ext  = dot > 0 ? filename.slice(dot) : '';
+  for (let n = 1; n < 1000; n++) {
+    const candidate = n === 1 ? filename : `${base}-${n}${ext}`;
+    try {
+      await dirHandle.getFileHandle(candidate); // no { create } → throws if absent
+    } catch (err) {
+      if (err && err.name === 'NotFoundError') return candidate;
+      throw err;
+    }
+  }
+  throw new Error(`Too many files named like ${filename}`);
+}
+
+/**
+ * Write a payload to a new file inside the vault directory. Never overwrites:
+ * if `filename` is taken, a "-2", "-3", … suffix is added (see
+ * uniqueVaultFilename). Resolves to the filename actually written.
+ *
+ * The write itself is not unit-testable under JSDOM — there is no real
+ * FileSystemWritableFileStream implementation to run this against — but it's
+ * a thin, direct wrapper around the documented File System Access calls.
+ */
+async function writeFileToVault(dirHandle, requestedName, contents) {
+  const filename   = await uniqueVaultFilename(dirHandle, requestedName);
   const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
   const writable   = await fileHandle.createWritable();
   await writable.write(contents);
   await writable.close();
+  return filename;
 }

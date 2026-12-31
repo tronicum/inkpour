@@ -14,6 +14,39 @@ new section here in the same commit as the version bump.
 
 ## [Unreleased]
 
+### Fixed
+- Numbered lists in HTML, PDF and Word exports count 1, 2, 3 again (they
+  all showed "1."), and nested lists stay nested.
+- Chats with Japanese, Chinese, Russian, Arabic or other non-Latin titles
+  get their real title as the filename instead of "chatgpt-export";
+  umlauts are no longer cut out.
+- Saving to your vault folder no longer overwrites an existing note with
+  the same name — it adds "-2", "-3", ….
+- Keyboard-shortcut and right-click exports work on Firefox, and show an
+  error if a download fails instead of doing nothing.
+- HTML, PDF and Word exports no longer mangle `i++`, emphasis inside inline
+  code, Wikipedia links with parentheses, C++/C# code blocks, or quotes and
+  thinking blocks with several paragraphs.
+- Code that itself contains ``` no longer breaks out of its code block;
+  nested lists and table cells with line breaks come through intact.
+- "Copy debug info" / "Report a bug" no longer include short page text such
+  as chat titles, and the bug-report link fits GitHub's length limit.
+- "Scrub local exports" now also covers "Copy as plain text" and the
+  in-page button's Markdown export and copy.
+- Shortcut, right-click and in-page exports say why they failed (e.g. the
+  AI is still answering) instead of stopping silently.
+- Links in exports are full URLs (relative page links used to be dead), and
+  "javascript:" links are dropped.
+- "**Note:** text" keeps its space after bold/italic text.
+- Secret scrubbing no longer hides `git@github.com:…` remotes or code like
+  `token = process.env.API_TOKEN`.
+- The toolbar icon lights up on exactly the supported sites (now including
+  duck.ai and Qwen, no longer every Google page).
+- Smaller fixes: Word exports keep literal `&lt;` text, Obsidian front matter
+  handles backslashes in titles, Google AI Mode no longer labels some answers
+  as "You", the "Loading older messages…" hint works, and export history
+  copes with a full browser storage.
+
 ## [0.4.35.3] - 2026-11-19
 
 ### Changed

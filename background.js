@@ -33,6 +33,14 @@ if (typeof importScripts === 'function') {
 
 const api = (typeof browser !== 'undefined') ? browser : chrome;
 
+// The content script writes its "Loading older messages…" progress to
+// storage.session for the popup to show. Content scripts can only use
+// storage.session once the background opens it to them (Chrome default is
+// trusted contexts only). Only those two progress keys ever live there.
+try {
+  api.storage?.session?.setAccessLevel?.({ accessLevel: 'TRUSTED_AND_UNTRUSTED_CONTEXTS' })?.catch?.(() => {});
+} catch (_) { /* unsupported — the progress hint just doesn't show */ }
+
 // ─── Background health beacon (Debug mode diagnostics) ────────────────────
 // Remote-inspecting a background context on iOS needs a cabled Mac and
 // Safari Web Inspector, which is not a realistic ask for someone running
@@ -150,15 +158,63 @@ api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 // temporary <a download> click into the active tab via the content script.
 const hasBrowserDownloads = !!(api.downloads && api.downloads.download);
 
+// Turn a data: URL back into a Blob (base64 or percent-encoded payload).
+function dataUrlToBlob(url) {
+  const comma = url.indexOf(',');
+  const meta  = url.slice(5, comma);           // after "data:"
+  const body  = url.slice(comma + 1);
+  const mime  = meta.replace(/;base64$/i, '');
+  if (/;base64$/i.test(meta)) {
+    const bin   = atob(body);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+  return new Blob([decodeURIComponent(body)], { type: mime });
+}
+
+// Firefox refuses data: URLs in downloads.download() ("Access denied for
+// URL data:…"), but runs this file as an event page where
+// URL.createObjectURL exists — so hand it a blob: URL instead. Chrome's
+// service worker has no createObjectURL and accepts data: URLs, so it keeps
+// those. Failures are surfaced as a toast instead of vanishing.
 function safeDownload(tabId, url, filename) {
   if (hasBrowserDownloads) {
-    api.downloads.download({ url, filename, saveAs: false });
+    let dlUrl = url;
+    if (url.startsWith('data:') && typeof URL.createObjectURL === 'function') {
+      try { dlUrl = URL.createObjectURL(dataUrlToBlob(url)); } catch (_) { dlUrl = url; }
+    }
+    const revoke = () => {
+      if (dlUrl !== url) setTimeout(() => { try { URL.revokeObjectURL(dlUrl); } catch (_) {} }, 60000);
+    };
+    Promise.resolve()
+      .then(() => api.downloads.download({ url: dlUrl, filename, saveAs: false }))
+      .then(revoke, err => {
+        revoke();
+        console.error('[Inkpour] download failed:', err);
+        api.tabs.sendMessage(tabId, {
+          action:  'showToast',
+          text:    `${api.i18n.getMessage('contentStatusExportFailed')}: ${err?.message || err}`,
+          variant: 'error',
+        }).catch(() => {});
+      });
   } else {
     // Safari path: ask content script to do the <a download> trick
     api.tabs.sendMessage(tabId, { action: 'safariDownload', url, filename });
     // Clean up object URL after a delay (content script may need a moment)
     setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 5000);
   }
+}
+
+// ─── Extraction failure feedback ──────────────────────────────────────────
+// Shortcut, right-click and in-page exports have no status UI of their own:
+// after the "Extracting…" toast, a failed or empty extraction (still
+// generating, no chat open, content script missing) used to just stop. Say
+// why instead. `err` is a thrown sendMessage error, `response` the content
+// script's { error, streaming } reply.
+function toastExtractFailure(tabId, response, err) {
+  const text = response?.error || err?.message || api.i18n.getMessage('contentNoMessagesFound');
+  api.tabs.sendMessage(tabId, { action: 'showToast', text: '✗ ' + text, variant: 'error' }).catch(() => {});
 }
 
 // ─── Downloads subfolder helper ───────────────────────────────────────────
@@ -214,8 +270,8 @@ api.runtime.onMessage.addListener((message, sender) => {
       // reason, the export itself must not be blocked by it.
       api.tabs.sendMessage(tabId, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
       response = await api.tabs.sendMessage(tabId, { action: 'extract' });
-    } catch { return; }
-    if (!response?.messages?.length) return;
+    } catch (err) { toastExtractFailure(tabId, null, err); return; }
+    if (!response?.messages?.length) { toastExtractFailure(tabId, response); return; }
 
     const stored   = await api.storage.local.get('inkpour_settings');
     const settings = Object.assign(
@@ -416,8 +472,8 @@ api.runtime.onInstalled.addListener(() => {
   // Parent item only appears on supported AI chat pages — reuse the exact
   // match patterns from manifest.json's content_scripts entry (read via the
   // manifest itself, not a separately maintained list) so this can't drift
-  // out of sync the way SUPPORTED_HOSTS below already has (still lists
-  // phind.com, still missing www.meta.ai/arena.ai). Only the parent item
+  // out of sync (the toolbar icon's own host list once did; it now uses the
+  // same patterns, see CONTENT_SCRIPT_PATTERNS). Only the parent item
   // needs documentUrlPatterns: the child items below are only reachable
   // through its submenu, so if the parent doesn't match, they never show.
   const documentUrlPatterns = api.runtime.getManifest()?.content_scripts?.[0]?.matches;
@@ -466,7 +522,11 @@ api.runtime.onInstalled.addListener(() => {
   });
 });
 
-api.contextMenus.onClicked.addListener(async (info, tab) => {
+// Guarded like contextMenus.create above: Firefox Android and Safari iOS
+// have no contextMenus, and an unguarded access here threw at top level,
+// so every listener registered after it (commands, shortcut relay, icon
+// updates) was never added.
+api.contextMenus?.onClicked?.addListener(async (info, tab) => {
   if (!tab?.id || !info.menuItemId.startsWith('inkpour-')) return;
   if (info.menuItemId === 'inkpour-parent') return;
   recordBgEvent('contextMenu:' + info.menuItemId);
@@ -477,10 +537,11 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     // right-click menu has no status UI of its own either.
     api.tabs.sendMessage(tab.id, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
     response = await api.tabs.sendMessage(tab.id, { action: 'extract' });
-  } catch {
+  } catch (err) {
+    toastExtractFailure(tab.id, null, err);
     return;
   }
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   const stored   = await api.storage.local.get('inkpour_settings');
   const settings = Object.assign(
@@ -587,7 +648,12 @@ async function doWebhook(settings, format, response, wordCount, tabId) {
     method:  'POST',
     headers: { 'Content-Type': 'application/json' },
     body:    JSON.stringify(record),
-  }).catch(() => {}); // best-effort
+  })
+    // Best-effort, but not silent: a rejected fetch is usually CORS (the
+    // endpoint must answer the preflight, as there is no host permission
+    // for arbitrary webhook hosts) and an HTTP error is the endpoint's.
+    .then(res => { if (!res.ok) console.warn('[Inkpour] Webhook returned HTTP', res.status, url); })
+    .catch(err => console.warn('[Inkpour] Webhook request failed (network or CORS):', err?.message || err, url));
 }
 
 // ─── GitHub Gist upload helper ────────────────────────────────────────────
@@ -679,10 +745,10 @@ async function runCommand(command) {
     api.tabs.sendMessage(tab.id, { action: 'showToast', text: api.i18n.getMessage('popupStatusExtracting') }).catch(() => {});
     response = await api.tabs.sendMessage(tab.id, { action: 'extract' });
   } catch {
-    return; // not a supported page
+    return; // not a supported page (no content script to show a toast either)
   }
 
-  if (!response?.messages?.length) return;
+  if (!response?.messages?.length) { toastExtractFailure(tab.id, response); return; }
 
   // Load user settings so keyboard shortcuts respect all preferences
   const stored   = await api.storage.local.get('inkpour_settings');
@@ -816,37 +882,14 @@ api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 const ICON_DEFAULT = { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/icon-48.png', 128: 'icons/icon-128.png' };
 const ICON_ACTIVE  = { 16: 'icons/icon-16-active.png', 32: 'icons/icon-32-active.png', 48: 'icons/icon-48-active.png', 128: 'icons/icon-128-active.png' };
 
-const SUPPORTED_HOSTS = [
-  'chatgpt.com', 'chat.openai.com',
-  'claude.ai',
-  'gemini.google.com', 'aistudio.google.com',
-  'www.google.com', 'google.com',
-  'copilot.microsoft.com', 'copilot.com', 'www.copilot.com',
-  'grok.com',
-  'console.groq.com',
-  'perplexity.ai',
-  'chat.deepseek.com',
-  'meta.ai', 'www.meta.ai',
-  'chat.mistral.ai',
-  'huggingface.co',
-  'poe.com',
-  'notebooklm.google.com',
-  'kagi.com',
-  'chat.z.ai',
-  'venice.ai',
-  'arena.ai', 'lmarena.ai', 'chat.lmsys.org',
-  'character.ai', 'www.character.ai',
-  'coral.cohere.com',
-  'pi.ai',
-];
+// Same patterns the content script is injected on (manifest.json), not a
+// separately kept host list — that one drifted (see urlMatchesContentScripts).
+const CONTENT_SCRIPT_PATTERNS = contentScriptPatterns(api.runtime.getManifest?.());
 
 function updateBadge(tabId, url) {
   if (!api.action) return; // not available in all browsers/contexts
   let isSupported = false;
-  try {
-    const hostname = new URL(url).hostname;
-    isSupported = SUPPORTED_HOSTS.some(h => hostname === h || hostname.endsWith('.' + h));
-  } catch { /* not a real URL */ }
+  isSupported = urlMatchesContentScripts(url, CONTENT_SCRIPT_PATTERNS);
 
   if (api.action.setIcon) {
     // Firefox MV3 support for per-tab setIcon is recent-ish and some very

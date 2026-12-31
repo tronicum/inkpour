@@ -175,23 +175,16 @@
       case 'br': return '\n';
       case 'hr': return '\n\n---\n\n';
 
+      // Edge whitespace goes outside the markers: "<strong>Note: </strong>x"
+      // must become "**Note:** x", not "**Note:**x".
       case 'strong':
-      case 'b': {
-        const inner = children().trim();
-        return inner ? `**${inner}**` : '';
-      }
+      case 'b': return wrapInline(children(), '**');
 
       case 'em':
-      case 'i': {
-        const inner = children().trim();
-        return inner ? `*${inner}*` : '';
-      }
+      case 'i': return wrapInline(children(), '*');
 
       case 'del':
-      case 's': {
-        const inner = children().trim();
-        return inner ? `~~${inner}~~` : '';
-      }
+      case 's': return wrapInline(children(), '~~');
 
       case 'mark': {
         // Highlighted text — render as bold (no universal MD highlight syntax)
@@ -303,7 +296,12 @@
           }
         }
         const code = (codeEl ?? node).textContent;
-        return `\n\n\`\`\`${lang}\n${code.trimEnd()}\n\`\`\`\n\n`;
+        // Fence longer than the longest backtick run inside the code, so code
+        // that itself contains ``` (e.g. a Markdown sample) can't close the
+        // block early. utils.js's fence regexes accept any length ≥ 3.
+        const longestRun = Math.max(0, ...(code.match(/`+/g) || []).map(r => r.length));
+        const fence = '`'.repeat(Math.max(3, longestRun + 1));
+        return `\n\n${fence}${lang}\n${code.trimEnd()}\n${fence}\n\n`;
       }
 
       case 'blockquote': {
@@ -316,9 +314,15 @@
       case 'li': return children();
 
       case 'a': {
-        const href = node.getAttribute('href') || '';
+        const rawHref = (node.getAttribute('href') || '').trim();
         const innerText = children();
-        if (!href || href.startsWith('#')) return innerText;
+        if (!rawHref || rawHref.startsWith('#')) return innerText;
+        // Absolute URL (a relative "/c/abc" is dead outside the page), and
+        // only web/mail links: a javascript:/data: href must not travel into
+        // the Markdown, Gist, Notion or JSON exports.
+        let href = rawHref;
+        try { href = new URL(rawHref, document.baseURI).href; } catch (_) { /* keep raw */ }
+        if (!/^(?:https?|mailto):/i.test(href)) return innerText;
 
         // ── Citation detection ────────────────────────────────────────────
         // Pattern 1: <a href="..."><sup>N</sup></a>   (Perplexity, academic)
@@ -464,19 +468,40 @@
     }
   }
 
+  function wrapInline(text, marker) {
+    const inner = text.trim();
+    if (!inner) return text.replace(/\S/g, '') ? ' ' : '';
+    const lead  = /^\s/.test(text) ? ' ' : '';
+    const trail = /\s$/.test(text) ? ' ' : '';
+    return `${lead}${marker}${inner}${marker}${trail}`;
+  }
+
   function convertList(listEl, ordered, depth = 0) {
     const indent = '  '.repeat(depth);
+    const start  = ordered ? (parseInt(listEl.getAttribute('start'), 10) || 1) : 1;
     return Array.from(listEl.children)
       .filter(el => el.tagName.toLowerCase() === 'li')
       .map((li, i) => {
-        const nested = li.querySelector('ul, ol');
-        const bullet  = ordered ? `${i + 1}.` : '*';
-        const inlineNodes = Array.from(li.childNodes).filter(
-          n => !(n.nodeType === Node.ELEMENT_NODE && ['ul', 'ol'].includes(n.tagName.toLowerCase()))
-        );
-        const inlineText = inlineNodes.map(convertNode).join('').trim();
-        let result = `${indent}${bullet} ${inlineText}`;
-        if (nested) {
+        const bullet = ordered ? `${start + i}.` : '*';
+        // Split the item into its inline text and every nested list, in
+        // order. Wrappers that contain a list (li > div > ul) are walked
+        // through rather than converted whole — converting them would emit
+        // the list a second time inside the item text.
+        const inlineParts = [];
+        const nestedLists = [];
+        const walk = nodes => {
+          for (const n of nodes) {
+            if (n.nodeType === Node.ELEMENT_NODE) {
+              const tag = n.tagName.toLowerCase();
+              if (tag === 'ul' || tag === 'ol') { nestedLists.push(n); continue; }
+              if (n.querySelector('ul, ol')) { walk(n.childNodes); continue; }
+            }
+            inlineParts.push(convertNode(n));
+          }
+        };
+        walk(li.childNodes);
+        let result = `${indent}${bullet} ${inlineParts.join('').trim()}`;
+        for (const nested of nestedLists) {
           result += '\n' + convertList(nested, nested.tagName.toLowerCase() === 'ol', depth + 1);
         }
         return result;
@@ -488,7 +513,10 @@
     const rows = Array.from(table.querySelectorAll('tr'));
     if (!rows.length) return '';
     const toRow = tr =>
-      Array.from(tr.querySelectorAll('th, td')).map(c => convertNode(c).replace(/\|/g, '\\|').trim());
+      Array.from(tr.querySelectorAll('th, td')).map(c => convertNode(c).replace(/\|/g, '\\|').trim()
+        // A cell with <br> or several <p> would put raw newlines in the row
+        // and break the table: keep the breaks as <br> (GFM-compatible).
+        .replace(/[ \t]*\n+[ \t]*/g, '<br>'));
     const header = toRow(rows[0]);
     const body   = rows.slice(1).map(toRow);
     // Detect numeric columns: if every non-empty body cell in a column looks like a number → right-align
@@ -860,7 +888,7 @@
     let reachedBottom = false;
     let sweepFailed = false;
 
-    try { await (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+    await setScrollProgress(true);
 
     try {
       jumpTo(0);
@@ -899,7 +927,7 @@
       // exception skipped both, leaving the page scrolled wherever the sweep
       // had reached and the indicator stuck on (found in Copilot's review of #37).
       try { jumpTo(originalTop); } catch (_) {}
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: false, inkpourScrollMsg: '' }); } catch (_) {}
+      await setScrollProgress(false);
     }
 
     if (sweepFailed || !byKey.size) return extractClaude();
@@ -2151,7 +2179,11 @@
       if (!messages.length) {
         const turns = document.querySelectorAll('[data-q], [data-message-role], [class*="conversation-turn"]');
         turns.forEach(el => {
-          const role = el.getAttribute('data-message-role') || el.getAttribute('data-q') ? 'You' : 'Gemini';
+          // (was `a || b ? 'You' : 'Gemini'`, which labelled every turn that
+          // had any data-message-role — assistant ones included — as "You")
+          const msgRole = el.getAttribute('data-message-role');
+          const isUser  = msgRole ? /^(user|human|query)$/i.test(msgRole) : el.hasAttribute('data-q');
+          const role    = isUser ? 'You' : 'Gemini';
           const c = htmlToMarkdown(el).trim();
           if (c) messages.push({ role, content: c });
         });
@@ -2251,7 +2283,7 @@
       // Bail if the container doesn't support scrolling (e.g. test environment)
       if (typeof container.scrollTo !== 'function') return;
 
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+      await setScrollProgress(true);
 
       container.scrollTo({ top: 0, behavior: 'smooth' });
 
@@ -2267,14 +2299,14 @@
           } else {
             stableCount = 0;
             prevHeight  = h;
-            try { (chrome || browser).storage.session.set({ inkpourScrolling: true, inkpourScrollMsg: 'Loading older messages…' }); } catch (_) {}
+            setScrollProgress(true);
             container.scrollTo({ top: 0, behavior: 'smooth' }); // keep scrolling as content loads
           }
         }, 350);
         setTimeout(() => { clearInterval(check); resolve(); }, 4000);
       });
 
-      try { await (chrome || browser).storage.session.set({ inkpourScrolling: false, inkpourScrollMsg: '' }); } catch (_) {}
+      await setScrollProgress(false);
 
       // Restore scroll position so the user still sees the bottom of the chat
       container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
@@ -2376,9 +2408,34 @@
     });
   }
 
+  // "Loading older messages…" progress for the popup, via storage.session
+  // (opened to content scripts by background.js). Best-effort: never throws
+  // or leaves an unhandled rejection.
+  function setScrollProgress(scrolling) {
+    try {
+      const p = api.storage?.session?.set({
+        inkpourScrolling: !!scrolling,
+        inkpourScrollMsg: scrolling ? 'Loading older messages…' : '',
+      });
+      return Promise.resolve(p).catch(() => {});
+    } catch (_) {
+      return Promise.resolve();
+    }
+  }
+
   // ─── Main extraction dispatcher ───────────────────────────────────────────
 
-  async function extractMessages() {
+  // Overlapping extractions (popup + shortcut, or a double click) shared the
+  // module-level _footnoteOffset and scroll sweep, so the second one numbered
+  // its footnotes after the first's. Run them one at a time.
+  let _extractQueue = Promise.resolve();
+  function extractMessages() {
+    const run = _extractQueue.then(() => extractMessagesNow());
+    _extractQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function extractMessagesNow() {
     // Reset the cross-message footnote counter for this extraction pass (see
     // _footnoteOffset above htmlToMarkdown) so [^N] numbers stay unique across
     // the whole exported document without carrying over from a previous
@@ -2425,6 +2482,15 @@
   }
 
   // ─── Title helpers ────────────────────────────────────────────────────────
+
+  // Same as titleToSlug() in src/utils.js (not loaded into content scripts):
+  // Unicode-aware, so non-Latin titles don't all collapse to "".
+  function titleToSlug(title) {
+    const slug = String(title || '').toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}]+/gu, '-')
+      .replace(/^-+|-+$/g, '');
+    return Array.from(slug).slice(0, 60).join('').replace(/-+$/g, '');
+  }
 
   function getCleanTitle() {
     const rawTitle = document.title.replace(/[<>:"/\\|?*\n]/g, ' ').trim() || 'Chat Export';
@@ -2692,11 +2758,14 @@
       try {
         const messages = await extractMessages();
         if (!messages.length) throw new Error(api.i18n.getMessage('contentNoMessagesFound'));
-        const title    = smartenTitle(getCleanTitle(), messages);
+        // "Scrub local exports" applies here too, same as the popup and the
+        // per-message copy buttons (redact.js is loaded ahead of this file).
+        const scrub    = s => (_scrubLocalExports && typeof redactSecrets === 'function') ? redactSecrets(s).cleaned : s;
+        const title    = scrub(smartenTitle(getCleanTitle(), messages));
         const platform = detectSite();
-        const slug     = title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+        const slug     = titleToSlug(title);
         const filename = `${platform}-${slug}`;
-        const md       = buildMarkdownInPage(messages, title, location.hostname);
+        const md       = scrub(buildMarkdownInPage(messages, title, location.hostname));
 
         if (action === 'md') {
           downloadInPage(md, `${filename}.md`, 'text/markdown;charset=utf-8');
@@ -3245,8 +3314,8 @@
   /**
    * Structural skeleton of the DOM: tag names, class names, and a safe subset
    * of attributes (data-, aria-, role, id — the kind of thing selectors match
-   * against), with every attribute value over 40 chars or containing
-   * sentence-like spacing blanked to just its name, and every text node
+   * against), printing a value only for the DEBUG_VALUE_ATTRS allowlist (and
+   * only when short and not sentence-like), and every text node
    * reduced to a bare character count. No message content, ever. Depth- and
    * size-capped so pasting it somewhere (or a future bot parsing it) stays
    * manageable on very long chats.
@@ -3254,6 +3323,27 @@
   // maxDepth was 25 until ChatGPT's octane UI (issue #58) put assistant text
   // at depth 26 — the report showed its wrapper as an empty element. Cut-off
   // subtrees are now marked explicitly so a cap can't pass for "empty".
+  // Attributes whose VALUE the debug report may print. Everything else
+  // (aria-label, id, other data-*) shows its name only: a length/punctuation
+  // heuristic let short content through — ChatGPT's sidebar puts chat titles
+  // in aria-label, markdown renderers derive heading ids from heading text,
+  // and sites stash queries in data-*. These are enumerations or app-defined
+  // hooks, never user text.
+  const DEBUG_VALUE_ATTRS = new Set([
+    'role', 'jsname', 'data-testid', 'data-message-author-role',
+    'data-message-role', 'data-message-type', 'data-role', 'data-state',
+    'aria-hidden', 'aria-expanded', 'aria-level', 'aria-live', 'aria-busy',
+    'aria-selected', 'aria-haspopup', 'aria-current', 'aria-pressed',
+    'aria-checked', 'aria-disabled', 'aria-modal', 'aria-orientation',
+  ]);
+
+  function debugAttr(attr) {
+    const name = attr.name.toLowerCase();
+    const show = DEBUG_VALUE_ATTRS.has(name) && attr.value &&
+      attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
+    return show ? `${attr.name}="${attr.value}"` : attr.name;
+  }
+
   function buildDomSkeleton(root, maxDepth = 40, maxChars = 150000) {
     let out = '';
     let truncated = false;
@@ -3263,8 +3353,7 @@
       for (const attr of el.attributes) {
         if (attr.name === 'class') continue; // handled separately below
         if (!/^(data-|aria-|role$|id$)/i.test(attr.name)) continue;
-        const looksSafe = attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
-        parts.push(looksSafe && attr.value ? `${attr.name}="${attr.value}"` : attr.name);
+        parts.push(debugAttr(attr));
       }
       return parts.join(' ');
     }
@@ -3394,8 +3483,7 @@
       for (const attr of node.attributes) {
         if (attr.name === 'class') continue;
         if (!/^(data-|aria-|role$|id$|jsname$)/i.test(attr.name)) continue;
-        const looksSafe = attr.value.length <= 40 && !/\s{2,}|[.!?](?:\s|$)/.test(attr.value);
-        attrs.push(looksSafe && attr.value ? `${attr.name}="${attr.value}"` : attr.name);
+        attrs.push(debugAttr(attr));
       }
       chain.push(`<${tag}${cls}${attrs.length ? ' ' + attrs.join(' ') : ''}>`);
       node = node.parentElement;
@@ -3617,7 +3705,7 @@
         return;
       }
       const cleanTitle = smartenTitle(getCleanTitle(), messages);
-      const slug = cleanTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60);
+      const slug = titleToSlug(cleanTitle);
       const platform = detectSite();
       // Passive Google share-link capture — only meaningful on Gemini/AI
       // Mode, where Google's own native "Share" button lives. See
